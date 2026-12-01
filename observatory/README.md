@@ -102,3 +102,10 @@ telemetry). The public seam already carries everything an honest observer
 needs: timestamps, voices, volunteered traces, and free-label formats.
 So the observer lives outside, pays its own costs, fails its own failures,
 and the protocol never learns it exists.
+
+## See also
+
+- [`docs/guides/04-outboard-observability-and-cep.md`](../docs/guides/04-outboard-observability-and-cep.md)
+  — opt-in outboard architecture for fleet-scale collaboration KPIs
+  (30m/60m `dialogue_class`, bilateral exchange rate, reply latency,
+  `split_brain_gap`) and bounded event-flux sentiment/knowledge CEP.

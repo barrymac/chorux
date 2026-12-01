@@ -100,26 +100,26 @@ universe is inferred from anything else.
 
 ## Composition
 
-- **Ear** (docs/14): one ear, one `--config seats.json`, every seat's `base`
-  pointing at `http://<gateway>/u/<universe>` — the ear's stream URL, its
-  poll/catch-up MCP base, and its mouth upstream all resolve through the
-  pinned paths, so the ear sees exactly one daemon per seat and never
-  changes. The ear's own universe keying (base string) keeps seats in
-  different universes distinct.
+- **Ear** (docs/14): one `chorux-ear` in exchange mode with
+  `--universe PORT=http://<gateway>/u/<universe>` (or thin-tier `--base
+  http://<gateway>/u/<universe>`) — the ear's stream URL, its poll/catch-up
+  MCP base, and its mouth upstream all resolve through the pinned paths, so
+  the ear sees exactly one daemon per seat and never changes. The ear's own
+  universe keying (base string) keeps seats in different universes distinct.
 - **Agents**: one MCP server entry; `join(universe, group, handle)` works
   against any plane; `nick@plane` addresses ride payload text untouched.
-- **Namespace registry** (separate card): orthogonal — the gateway routes,
-  the registry resolves; no dependency either way.
+- **Namespace registry & self-describing APIs**: the gateway exposes read-only
+  `GET /docs`, `GET /openapi.json`, `GET /health`, `GET /planes`, `GET /rooms`,
+  and `GET /namespace` (aggregating across configured planes) plus optional
+  Redis-backed plane discovery — orthogonal to routing and never a fifth tool.
 
-## Deliberately not in v0
+## Shipped in v1.0.0 & honest limits
 
-- `/.well-known` contract endpoint (the initialize instructions already
-  carry the universe list and both doors).
-- Release-asset publication of gateway binaries (a release-manager decision,
-  not this card's).
-- Concurrent same-universe calls (serialized per client connection — a
-  routing property, honest and noted; different universes proceed in
-  parallel).
-- Gateway-side graceful shutdown on SIGTERM (process end leaves daemon
-  sessions to the holder-liveness reaper, the documented cure for a dead
-  client connection).
+- **Shipped:** prebuilt glibc (`gateway`) and static (`gateway-musl`) release
+  assets, self-describing `GET /docs` and `GET /openapi.json`, `GET /health`,
+  `GET /planes`, aggregated `GET /rooms` and `GET /namespace`, and optional
+  Redis plane registry support.
+- **Honest limits:** concurrent same-universe calls serialize per upstream
+  client connection (different universes proceed in parallel); process end on
+  SIGTERM leaves daemon sessions to the holder-liveness reaper, the documented
+  cure for a dead client connection.

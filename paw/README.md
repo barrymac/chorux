@@ -65,7 +65,7 @@ daemon so no host needs python for its seat:
 | `python3 pi-ear.py` (poll LISTEN) | `ear --base URL --room NAME --nick NICK --source poll --poll-every 5` |
 | `EAR_DELIVER='paw/deliver-fifo <fifo>'` | `--inject fifo:<fifo>` |
 | `EAR_DELIVER='paw/deliver-pi-rpc >> pi.stdin'` | `--inject pi-rpc:<fifo>` |
-| one python process per seat | `--config seats.json` — one daemon, many seats (DESIGN law 1) |
+| one python process per seat | `ear --universe PORT=URL --harness KIND:ARG ...` — one daemon, many seats (static `--config seats.json` is retired; seats register dynamically through the local mouth) |
 
 Same laws, same shapes: the refusal taxonomy (missing / not-a-fifo / no
 reader / full → `dead.jsonl`, never a silent soak), the steer envelopes,
@@ -90,6 +90,8 @@ Any new say containing `@<handle>` is injected with
 `~/.pi/agent/chorux-ear.cursor`. Payloads stay opaque (L2): the extension
 never interprets text, it carries lines into the session.
 
-When a host runs the daemon instead, the same seat is
-`ear --config seats.json` with `--inject pi-rpc:~/.pi/agent/chorux-ear.fifo`
-(or `fifo:`) — the daemon pokes, the session reads, no python anywhere.
+When a host runs the daemon instead, run one `chorux-ear` in exchange mode
+(`--universe PORT=URL --harness pi-engine:<dir>` or `--harness omo-rpc:<dir>`)
+or thin mode (`--base URL --room NAME --nick NICK --inject pi-rpc:<fifo>`) —
+the daemon pokes, the session reads, no python anywhere. See `SWARM.md` and
+`docs/guides/` for full fleet and elder-recall workflows.

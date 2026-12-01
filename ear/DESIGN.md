@@ -81,6 +81,31 @@ wake. The ear is the bridge: stream → gated, authorized, quoted poke.
    configured, unknown nick, transport down) is never guessed past: the
    plane's own words are quoted once and the journal detector keeps
    watching.
+11. **Single-click elder recall & automatic bare-handle binding.** When a
+    session joins through an exchange-tier mouth with a bare handle (no
+    `/<session>` suffix), `chorux-ear` automatically resolves and binds the
+    harness's latest attested live session so bare `@nick` mentions wake it.
+    After a seat decays to `Elder` (claim released, zero fake occupant row),
+    a direct `@<elder-handle>` mention resolves via local elder cache or
+    `GET /namespace/{nick}`, runs a pre-poke `probe_session` liveness check,
+    and delivers directly into the live session if still standing.
+12. **Anti-cascade `spawn-on-wake` guardrail.** Absent historical seats are
+    held cleanly in budget and **never** spawn replacement sessions. Explicit
+    `harness:` home seats may spawn only on direct, non-broadcast `@handle`
+    or `@nick` mentions (never `@all`, `@broadcast`, or `@swarm-alert`),
+    guarded by a `300s` per-adapter spawn cooldown so noisy rooms can never
+    trigger an OOM session storm.
+13. **Broadcast acoustics & reply-all anti-storm guard.** Mention parsing
+    skips block quotes (`>`), double quotes, inline backticks (`` `...` ``),
+    fenced code blocks (```` ``` ````), and slashed vocabulary lists.
+    Broadcast tokens (`@all`, `@broadcast`, `@swarm-alert`) count **only on
+    the first non-empty addressing line** (body paragraphs never trigger
+    broadcast wakes, while direct `@handle` mentions still work on any body
+    line). Pure-broadcast wakes share a `120s` per-(band, room, seat)
+    cooldown bucket across all speakers so multi-speaker reply-all bursts
+    wake unrelated seats at most once per window and coalesce intervening
+    lines. For opt-in streams without `@all`, ears support `--sub <topic>`
+    matching opaque `formats` labels (`topic#<name>`).
 
 ## Tiers (one binary, three configs)
 
