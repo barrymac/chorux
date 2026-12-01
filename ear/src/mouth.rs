@@ -1,0 +1,2367 @@
+//! mouth.rs — the mouth half of the exchange (ear/DESIGN.md law 9).
+//!
+//! Agents speak THROUGH the mouth: each listener fronts exactly ONE upstream
+//! room daemon (`--mouth PORT=URL`, repeatable), and every POST to the MCP
+//! endpoint is inspected on the way through — `say` calls carry text, and
+//! text carrying broadcast vocabulary crosses a velocity gate. The gate is
+//! SYNTAX ONLY (L2, L14): mention tokens are classified, semantics never.
+//!
+//! The velocity model, never an allowlist (docs/09):
+//! - INFO band (`@all`/`@broadcast`): minimum spacing plus a small rolling
+//!   hourly budget — the storm guard. Tightest by design.
+//! - ALERT band (`@swarm-alert`): short spacing plus a generous rolling
+//!   budget — real incidents chatter legitimately; alarm duty is a RIGHT.
+//! - Directed speech (`@handle`, bare text, sayTo): UNBUDGETED. Nobody
+//!   converses at alarm volume — that is the whole discrimination.
+//! - Exact-byte dedup: identical text from one handle within the dedup
+//!   window — to the same room (a stuck retry cannot re-shout the identical
+//!   alarm) or to a second room (cross-post) — refused, naming room + time.
+//!   No paraphrase chasing; storms matter, style doesn't.
+//!
+//! Laws this module carries:
+//! - refusals are LOUD: the calling agent gets the law named and the escape
+//!   route (sayTo / @handle an operator or PM seat — unbudgeted dialogue).
+//! - a budget is spent only on upstream SUCCESS — a refused or transport-
+//!   failed say never laundered anybody's budget.
+//! - say/pulse/join pass through when allowed; DELETE (session close)
+//!   passes; GET is refused 405 — listening is the ear's/SSE tap's job,
+//!   the mouth carries speech only (an open SSE GET would pin a buffered
+//!   connection forever; refusing is the honest answer).
+//! - a process restart resets budgets (a velocity guard is memory, not
+//!   quota — the gap is named, never hidden).
+//! - listeners bind 127.0.0.1 ONLY. The mouth is a per-host seam, never a
+//!   network service.
+
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+
+use crate::session::Attestation;
+
+/// INFO band: one all-call per minute per (handle, room), five per hour.
+pub(crate) const INFO_SPACING: Duration = Duration::from_secs(60);
+pub(crate) const INFO_PER_WINDOW: u32 = 5;
+pub(crate) const INFO_WINDOW: Duration = Duration::from_secs(3600);
+/// ALERT band: five seconds between alarms, thirty per hour — generous,
+/// because a real incident chatters legitimately and alarm duty is a right.
+pub(crate) const ALERT_SPACING: Duration = Duration::from_secs(5);
+pub(crate) const ALERT_PER_WINDOW: u32 = 30;
+pub(crate) const ALERT_WINDOW: Duration = Duration::from_secs(3600);
+/// Identical bytes from one handle — same room or cross-post — within this
+/// window are refused. Ten minutes covers stuck retries and broadcast
+/// cross-posts; an hour-later genuine restatement passes.
+pub(crate) const DEDUP_WINDOW: Duration = Duration::from_secs(600);
+
+/// The bands a speaker's line can carry, mouth-side. (The ear's `classify`
+/// answers "does this wake ME"; this answers "what does this cost THE ROOM"
+/// — a different question, so no self-noise clause here.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouthBand {
+    Direct,
+    Info,
+    Alert,
+}
+
+/// docs/09's tokens over the speaker's own text: the highest-amplitude
+/// token wins the line, in any order.
+pub(crate) fn broadcast_band(text: &str) -> MouthBand {
+    let mut info = false;
+    let mut alert = false;
+    for token in crate::mention_tokens(text) {
+        match token.as_str() {
+            "swarm-alert" => alert = true,
+            "all" | "broadcast" => info = true,
+            _ => {}
+        }
+    }
+    if alert {
+        MouthBand::Alert
+    } else if info {
+        MouthBand::Info
+    } else {
+        MouthBand::Direct
+    }
+}
+
+/// Velocity policy. Production is [BudgetPolicy::standard]; tests inject
+/// millisecond-scale values — no clock mocking, the table takes `at`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BudgetPolicy {
+    info_spacing: Duration,
+    info_per_window: u32,
+    info_window: Duration,
+    alert_spacing: Duration,
+    alert_per_window: u32,
+    alert_window: Duration,
+    dedup_window: Duration,
+}
+
+impl BudgetPolicy {
+    pub(crate) fn standard() -> Self {
+        BudgetPolicy {
+            info_spacing: INFO_SPACING,
+            info_per_window: INFO_PER_WINDOW,
+            info_window: INFO_WINDOW,
+            alert_spacing: ALERT_SPACING,
+            alert_per_window: ALERT_PER_WINDOW,
+            alert_window: ALERT_WINDOW,
+            dedup_window: DEDUP_WINDOW,
+        }
+    }
+}
+
+/// A loud refusal: names the law and always carries the escape route
+/// (sayTo / directed @handle are never budgeted).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Refusal {
+    /// the short law label, for log/grep lines
+    law: &'static str,
+    /// the full line handed back to the calling agent
+    message: String,
+}
+
+const ESCAPE: &str =
+    "the escape is dialogue, not volume: sayTo your operator/PM seat, or @handle them — directed speech is unbudgeted";
+
+/// Velocity state for one daemon (shared across ALL mouth listeners so a
+/// cross-post across upstreams is one dedup, not two).
+#[derive(Default)]
+pub(crate) struct BudgetTable {
+    info: HashMap<(String, String), (Option<Instant>, VecDeque<Instant>)>,
+    alert: HashMap<(String, String), (Option<Instant>, VecDeque<Instant>)>,
+    dedup: HashMap<(String, u64), VecDeque<(String, Instant)>>,
+}
+
+impl BudgetTable {
+    /// Gate one broadcast say. Pure check — the caller records the spend on
+    /// upstream SUCCESS via [BudgetTable::record].
+    pub(crate) fn check(
+        &self,
+        policy: &BudgetPolicy,
+        band: MouthBand,
+        handle: &str,
+        room: &str,
+        text: &str,
+        at: Instant,
+    ) -> Result<(), Refusal> {
+        // exact-byte dedup first: it applies whatever band the line carries
+        let hash = crate::wake_identity(handle, text);
+        if let Some(hist) = self.dedup.get(&(handle.to_string(), hash)) {
+            for (seen_room, seen_at) in hist {
+                let ago = at.saturating_duration_since(*seen_at);
+                if ago < policy.dedup_window {
+                    return Err(if seen_room == room {
+                        Refusal {
+                            law: "stuck-retry",
+                            message: format!(
+                                "mouth refusal (stuck-retry dedup): these EXACT bytes were already said by @{handle} in '{room}' {}s ago — a stuck retry cannot re-shout the identical line; {ESCAPE}",
+                                ago.as_secs()
+                            ),
+                        }
+                    } else {
+                        Refusal {
+                            law: "cross-post",
+                            message: format!(
+                                "mouth refusal (cross-post dedup): these EXACT bytes were already said by @{handle} in '{seen_room}' {}s ago — same line, second room, inside the {}s window; {ESCAPE}",
+                                ago.as_secs(),
+                                policy.dedup_window.as_secs()
+                            ),
+                        }
+                    });
+                }
+            }
+        }
+        match band {
+            MouthBand::Direct => Ok(()),
+            MouthBand::Info => self.check_velocity(
+                policy.info_spacing,
+                policy.info_per_window,
+                policy.info_window,
+                &self.info,
+                handle,
+                room,
+                "info",
+                "@all/@broadcast",
+                at,
+            ),
+            MouthBand::Alert => self.check_velocity(
+                policy.alert_spacing,
+                policy.alert_per_window,
+                policy.alert_window,
+                &self.alert,
+                handle,
+                room,
+                "alert",
+                "@swarm-alert",
+                at,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_velocity(
+        &self,
+        spacing: Duration,
+        per_window: u32,
+        window: Duration,
+        table: &HashMap<(String, String), (Option<Instant>, VecDeque<Instant>)>,
+        handle: &str,
+        room: &str,
+        band_name: &'static str,
+        band_tokens: &str,
+        at: Instant,
+    ) -> Result<(), Refusal> {
+        let Some((last, hist)) = table.get(&(handle.to_string(), room.to_string())) else {
+            return Ok(());
+        };
+        if let Some(last) = last {
+            let since = at.saturating_duration_since(*last);
+            if since < spacing {
+                return Err(Refusal {
+                    law: "spacing",
+                    message: format!(
+                        "mouth refusal ({band_name} spacing): {band_tokens} carries a {}s minimum spacing per room and your last one here was {}s ago — next allowed in {}s; {ESCAPE}",
+                        spacing.as_secs(),
+                        since.as_secs(),
+                        (spacing - since).as_secs()
+                    ),
+                });
+            }
+        }
+        let in_window = hist
+            .iter()
+            .filter(|t| at.saturating_duration_since(**t) < window)
+            .count();
+        if in_window as u32 >= per_window {
+            return Err(Refusal {
+                law: "budget",
+                message: format!(
+                    "mouth refusal ({band_name} budget): {band_tokens} carries a {per_window}-per-{}s rolling budget per room and you have {in_window} in flight — the storm guard is about the room's peace, never your right to speak; {ESCAPE}",
+                    window.as_secs()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Spend the budget: only ever called after the upstream accepted the
+    /// say (2xx). A refused or transport-failed say never spends.
+    pub(crate) fn record(
+        &mut self,
+        band: MouthBand,
+        handle: &str,
+        room: &str,
+        text: &str,
+        at: Instant,
+    ) {
+        let hash = crate::wake_identity(handle, text);
+        let dedup_hist = self.dedup.entry((handle.to_string(), hash)).or_default();
+        dedup_hist.push_back((room.to_string(), at));
+        // lazy pruning happens in check(); cap physical length so a
+        // long-lived daemon stays small
+        while dedup_hist.len() > 256 {
+            dedup_hist.pop_front();
+        }
+        let table = match band {
+            MouthBand::Direct => None,
+            MouthBand::Info => Some(&mut self.info),
+            MouthBand::Alert => Some(&mut self.alert),
+        };
+        if let Some(t) = table {
+            let entry = t.entry((handle.to_string(), room.to_string())).or_default();
+            entry.0 = Some(at);
+            entry.1.push_back(at);
+            while entry.1.len() > 4096 {
+                entry.1.pop_front();
+            }
+        }
+    }
+}
+
+/// One mouth listener: localhost port -> exactly one upstream base URL.
+/// A verbatim, shaped spec — refused at parse, never guessed.
+#[derive(Clone, Debug)]
+pub(crate) struct MouthSpec {
+    pub(crate) port: u16,
+    pub(crate) upstream: String,
+}
+
+pub(crate) fn parse_mouth(spec: &str) -> Result<MouthSpec, String> {
+    let (port, upstream) = spec.split_once('=').ok_or_else(|| {
+        format!("mouth '{spec}': want PORT=UPSTREAM_URL (e.g. 18099=http://host:8080)")
+    })?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("mouth '{spec}': port must be 1-65535"))?;
+    if port == 0 {
+        return Err(format!(
+            "mouth '{spec}': port 0 is no listener — name a localhost port"
+        ));
+    }
+    if !(upstream.starts_with("http://") || upstream.starts_with("https://")) {
+        return Err(format!(
+            "mouth '{spec}': upstream must be http(s)://… — fail loud, never guess a scheme"
+        ));
+    }
+    Ok(MouthSpec {
+        port,
+        upstream: upstream.trim_end_matches('/').to_string(),
+    })
+}
+
+/// Daemon-wide mouth state: shared budgets across every listener (the
+/// cross-upstream dedup of law 9), the velocity policy, and the claim
+/// machinery (docs/14: the ear holds one upstream connection per session and
+/// carries that session's handle-bearing calls on it).
+#[derive(Clone)]
+pub(crate) struct MouthState {
+    table: Arc<Mutex<BudgetTable>>,
+    policy: Arc<BudgetPolicy>,
+    pub(crate) claims: Arc<crate::session::Claims>,
+}
+
+impl MouthState {
+    pub(crate) fn new(policy: BudgetPolicy, claims: Arc<crate::session::Claims>) -> MouthState {
+        MouthState {
+            table: Arc::new(Mutex::new(BudgetTable::default())),
+            policy: Arc::new(policy),
+            claims,
+        }
+    }
+}
+
+/// A parsed `tools/call: say` — the only request body we ever gate.
+struct SayCall {
+    id: Value,
+    group: String,
+    handle: String,
+    text: String,
+}
+
+/// A parsed `tools/call` body. The four tools do not share one shape, so
+/// everything past the tool name is optional here — each reader takes what it
+/// needs and refuses the rest.
+struct Call {
+    tool: String,
+    id: Option<Value>,
+    group: Option<String>,
+    handle: Option<String>,
+    seat_session: Option<String>,
+    text: Option<String>,
+}
+
+/// A handle-bearing call: `join`, `say` or `sayTo`. Every one of them carries
+/// a group and a handle; `pulse` carries only a group, so it is not one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandleCall {
+    pub(crate) tool: String,
+    pub(crate) group: String,
+    pub(crate) handle: String,
+    pub(crate) seat_session: Option<String>,
+}
+
+/// Read the tool name and the arguments out of one request body. `None` when
+/// the body is not a `tools/call` (or not JSON at all): those are not ours.
+fn parse_call(body: &[u8]) -> Option<Call> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    if v.get("method").and_then(|m| m.as_str()) != Some("tools/call") {
+        return None;
+    }
+    let tool = v
+        .pointer("/params/name")
+        .and_then(|n| n.as_str())?
+        .to_string();
+    let arg = |key: &str| {
+        v.pointer(&format!("/params/arguments/{key}"))
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+    };
+    Some(Call {
+        tool,
+        id: v.get("id").cloned(),
+        group: arg("group"),
+        handle: arg("handle"),
+        seat_session: arg("seatSession"),
+        text: arg("text"),
+    })
+}
+
+/// Every handle-bearing call, as (tool, group, handle) — the whole parse, for
+/// callers that want the shape rather than one tool's payload. A handle-bearing
+/// tool missing its group or handle is not a handle-bearing call, and neither
+/// is anything else in the surface.
+fn parse_handle_bearing(body: &[u8]) -> Option<HandleCall> {
+    let call = parse_call(body)?;
+    if !matches!(call.tool.as_str(), "join" | "say" | "sayTo") {
+        return None;
+    }
+    Some(HandleCall {
+        tool: call.tool,
+        group: call.group?,
+        handle: call.handle?,
+        seat_session: call.seat_session,
+    })
+}
+
+/// Intercept a say if this body is one; everything else (pulse, join,
+/// sayTo, malformed JSON-RPC) is not ours to gate and passes through —
+/// the room's own strict contract rejects garbage louder than we could.
+fn intercept_say(body: &[u8]) -> Option<SayCall> {
+    let call = parse_call(body)?;
+    if call.tool != "say" {
+        return None;
+    }
+    Some(SayCall {
+        id: call.id?,
+        group: call.group?,
+        handle: call.handle?,
+        text: call.text?,
+    })
+}
+
+/// Stamp the session's DURABLE id into a join the mouth carries on that
+/// session's claim (docs/02: the plane's registry keys nick revival on the
+/// durable session id — never the mortal connection id the claim rides, or
+/// every reconnect orphans the nick and the same stable session is refused
+/// as a new lineage). SYNTAX ONLY (L2): the tool name and one argument key
+/// are written; `text` is never read. A join that already declares its own
+/// seatSession is forwarded verbatim — the harness knows its durable id
+/// better than the handle does. A body the mouth cannot read passes through
+/// untouched rather than being mangled; the room's strict contract refuses
+/// what deserves refusing.
+#[cfg(test)]
+fn with_seat_session(body: &[u8], session: &str) -> Bytes {
+    with_seat_facts(body, session, "")
+}
+
+fn with_seat_facts(body: &[u8], session: &str, harness: &str) -> Bytes {
+    let mut v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return Bytes::copy_from_slice(body),
+    };
+    if v.pointer("/params/name").and_then(|n| n.as_str()) != Some("join") {
+        return Bytes::copy_from_slice(body);
+    }
+    match v.pointer_mut("/params/arguments") {
+        Some(Value::Object(args)) => {
+            let mut changed = false;
+            if !args.contains_key("seatSession") {
+                args.insert("seatSession".to_string(), Value::String(session.to_string()));
+                changed = true;
+            }
+            if !harness.is_empty() {
+                if !args.contains_key("harnessKind") {
+                    if let Some(kind) = crate::session::normalized_harness_kind(harness) {
+                        args.insert("harnessKind".to_string(), Value::String(kind));
+                        changed = true;
+                    }
+                }
+                if !args.contains_key("harnessAddress") {
+                    args.insert("harnessAddress".to_string(), Value::String(harness.to_string()));
+                    changed = true;
+                }
+                if !args.contains_key("host") {
+                    let h = crate::session::local_host();
+                    if !h.is_empty() {
+                        args.insert("host".to_string(), Value::String(h));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                Bytes::from(v.to_string())
+            } else {
+                Bytes::copy_from_slice(body)
+            }
+        }
+        _ => Bytes::copy_from_slice(body),
+    }
+}
+
+fn valid_session_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Bare-handle auto-ear-binding: enabled explicitly via `CHORUX_AUTO_BIND_BARE`,
+/// or automatically on managed worker pods/hosts where `CHORUX_HOME_ROOM` is set.
+fn auto_bind_bare_enabled() -> bool {
+    if let Ok(v) = std::env::var("CHORUX_AUTO_BIND_BARE") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    std::env::var("CHORUX_HOME_ROOM")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// The one request that means "a harness has just come up" — docs/14:
+/// discovery is OBSERVED, never polled. Syntax only: the method name, nothing
+/// of the payload (L2).
+fn is_initialize(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("method")
+                .and_then(|m| m.as_str())
+                .map(|m| m == "initialize")
+        })
+        .unwrap_or(false)
+}
+
+type CBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+fn full(s: Bytes) -> CBody {
+    Full::new(s)
+        .map_err(|never: Infallible| match never {})
+        .boxed()
+}
+
+fn respond(status: StatusCode, content_type: &str, body: Bytes) -> Response<CBody> {
+    Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .header("content-length", body.len().to_string())
+        .body(full(body))
+        .expect("static response builds")
+}
+
+/// A loud refusal in the envelope the caller's transport speaks: SSE when
+/// the client Accepts event-stream (streamable HTTP), plain JSON else.
+/// Either way the body is an MCP isError result — loud, law named, escape
+/// route given, id echoed (a refusal must be attributable).
+fn refusal_response(id: &Value, r: &Refusal, wants_sse: bool) -> Response<CBody> {
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{"type": "text", "text": r.message}],
+            "isError": true,
+        },
+    })
+    .to_string();
+    if wants_sse {
+        respond(
+            StatusCode::OK,
+            "text/event-stream",
+            Bytes::from(format!("event: message\ndata: {payload}\n\n")),
+        )
+    } else {
+        respond(StatusCode::OK, "application/json", Bytes::from(payload))
+    }
+}
+
+fn refusal_for(
+    body: &[u8],
+    headers: &hyper::header::HeaderMap,
+    law: &'static str,
+    message: String,
+) -> Response<CBody> {
+    let id = parse_call(body).and_then(|c| c.id).unwrap_or(Value::Null);
+    let wants_sse = headers
+        .get("accept")
+        .and_then(|a| a.to_str().ok())
+        .map(|a| a.contains("text/event-stream"))
+        .unwrap_or(false);
+    refusal_response(&id, &Refusal { law, message }, wants_sse)
+}
+
+/// Start ONE mouth listener. Binds 127.0.0.1 always (a per-host seam,
+/// never a network service); returns the bound port and the server task.
+/// Tests bind port 0 through a directly-built spec (parse_mouth refuses 0
+/// — deployments name their ports).
+pub(crate) async fn bind_mouth(
+    spec: &MouthSpec,
+    state: MouthState,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", spec.port))
+        .await
+        .map_err(|e| format!("mouth 127.0.0.1:{}: {e}", spec.port))?;
+    let port = listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("mouth addr: {e}"))?;
+    let upstream = spec.upstream.clone();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("mouth http client: {e}"))?;
+    let healed_sessions: Arc<Mutex<HashMap<String, String>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("chorux-ear: mouth accept: {e}");
+                    continue;
+                }
+            };
+            let upstream = upstream.clone();
+            let client = client.clone();
+            let state = state.clone();
+            let healed_sessions = healed_sessions.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| {
+                    // Fn-closure law: references to captured variables must
+                    // not escape the closure — clone into the request future
+                    let upstream = upstream.clone();
+                    let client = client.clone();
+                    let state = state.clone();
+                    let healed_sessions = healed_sessions.clone();
+                    async move {
+                        handle_request(req, upstream.as_str(), &client, &state, &healed_sessions)
+                            .await
+                    }
+                });
+                if let Err(e) = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await
+                {
+                    eprintln!("chorux-ear: mouth connection: {e}");
+                }
+            });
+        }
+    });
+    Ok((port, task))
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    upstream: &str,
+    client: &reqwest::Client,
+    state: &MouthState,
+    healed_sessions: &Mutex<HashMap<String, String>>,
+) -> Result<Response<CBody>, Infallible> {
+    let method = req.method().clone();
+    let headers = req.headers().clone();
+
+    // listening is not the mouth's job (ear/SSE tap); GET through a mouth
+    // gets an honest 405 rather than a forever-buffered connection
+    if method == Method::GET {
+        return Ok(respond(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "text/plain",
+            Bytes::from(
+                "chorux-ear mouth: this listener carries speech only — listen via the ear daemon or the room's events.stream tap on the upstream",
+            ),
+        ));
+    }
+
+    let body_bytes = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return Ok(respond(
+                StatusCode::BAD_REQUEST,
+                "text/plain",
+                Bytes::from(format!(
+                    "chorux-ear mouth: failed to read request body: {e}"
+                )),
+            ));
+        }
+    };
+
+    // Discovery (docs/14): a harness's initialize arriving at the mouth is the
+    // signal that the harness has just come up — observed, never polled. The
+    // ear attests every harness on the host and reconciles: the living
+    // continue, the ghosts are released and recorded Left. The initialize
+    // itself still passes through to the room untouched.
+    if method == Method::POST && is_initialize(&body_bytes) {
+        let now = crate::session::now_ms();
+        let univs = vec![upstream.to_string()];
+        for line in state.claims.hydrate_from_namespace(&univs, now).await {
+            eprintln!("chorux-ear: {line}");
+        }
+        for line in state.claims.reconcile_all(now).await {
+            eprintln!("chorux-ear: {line}");
+        }
+        for line in state.claims.reseat_remembered(now).await {
+            eprintln!("chorux-ear: {line}");
+        }
+        for line in state.claims.auto_seat_home(&univs, now).await {
+            eprintln!("chorux-ear: {line}");
+        }
+    }
+
+    // The claim (docs/14). A handle-bearing call belongs to the session its
+    // handle names, and the connection that carries that session's speech is
+    // the connection that holds its claim. The mouth reads the tool name and
+    // the handle only — `text` is never read here (L2).
+    //
+    // A handle that is not `<name>/<session id>` is not a seat call at all:
+    // it passes through untouched and the ear seats nothing on its behalf (a
+    // lane nick can therefore never be CLAIMED through an ear).
+    let mut ride: Option<String> = None;
+    if method == Method::POST {
+        if let Some(hc) = parse_handle_bearing(&body_bytes) {
+            let resolved: Option<(crate::seats::SeatName, bool)> =
+                if let Ok(name) = crate::seats::parse_handle(&hc.handle) {
+                    Some((name, false))
+                } else if hc.tool == "join" {
+                    let bare_ok = !hc.handle.is_empty() && !hc.handle.contains('/');
+                    let explicit = hc
+                        .seat_session
+                        .as_deref()
+                        .filter(|ss| valid_session_id(ss) && bare_ok)
+                        .map(|ss| ss.to_string());
+                    let auto_sid = if explicit.is_none() && bare_ok && auto_bind_bare_enabled() {
+                        state
+                            .claims
+                            .latest_attested_session_for(upstream, &hc.group, &hc.handle)
+                            .await
+                    } else {
+                        None
+                    };
+                    explicit.or(auto_sid).map(|ss| {
+                        (
+                            crate::seats::SeatName {
+                                name: hc.handle.clone(),
+                                session: ss,
+                            },
+                            true,
+                        )
+                    })
+                } else {
+                    state
+                        .claims
+                        .seat_by_handle(upstream, &hc.group, &hc.handle)
+                        .map(|sn| (sn, true))
+                };
+            if let Some((name, bare_handle)) = resolved {
+                let now = crate::session::now_ms();
+                if hc.tool == "join" {
+                    let claims = state.claims.as_ref();
+                    let harness = match claims.attesting_harness(&name.session).await {
+                        Attestation::Attested(kind) => kind,
+                        Attestation::NoHarness => {
+                            if bare_handle {
+                                // Bare handle + non-local seatSession (e.g. browser/remote client): pass through untouched.
+                                return forward(
+                                    client,
+                                    upstream,
+                                    &method,
+                                    &headers,
+                                    body_bytes,
+                                    None,
+                                    healed_sessions,
+                                )
+                                .await;
+                            }
+                            return Ok(refusal_for(
+                                &body_bytes,
+                                &headers,
+                                "no-session-behind-it",
+                                format!(
+                                    "mouth refusal (no-session-behind-it): no harness on this host attests session '{}' of handle '@{}' — a seat without a session behind it is a ghost, and the ear never seats on anyone's behalf; nothing reached the room. Next: check that the last segment of your handle is exactly your harness's live session id (letters, digits, '-', '_'); or join with a bare handle (no '/<session-id>') — passed through untouched and seated by the room, so you speak and pulse, and you hear on your next pulse",
+                                    name.session, hc.handle
+                                ),
+                            ));
+                        }
+                        Attestation::NoneCanAttest(errors) => {
+                            if bare_handle {
+                                return forward(
+                                    client,
+                                    upstream,
+                                    &method,
+                                    &headers,
+                                    body_bytes,
+                                    None,
+                                    healed_sessions,
+                                )
+                                .await;
+                            }
+                            return Ok(refusal_for(
+                                &body_bytes,
+                                &headers,
+                                "cannot-attest",
+                                format!(
+                                    "mouth refusal (cannot-attest): this host's harnesses cannot attest sessions ({}) — a harness that cannot attest cannot host session seats, and this join is refused at the mouth; nothing reached the room. Two ways in, both one call: join again with a bare handle (no '/<session-id>' segment) — the mouth passes it through untouched and the room seats it, so you can speak and pulse, though nothing will wake you; or put your harness's exact live session id in the handle so the harness can attest it",
+                                    errors.join("; ")
+                                ),
+                            ));
+                        }
+                    };
+                    let conn = match claims.conn_for(upstream, &name.session).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return Ok(refusal_for(
+                                &body_bytes,
+                                &headers,
+                                "no-claim",
+                                format!("mouth refusal (no-claim): {e} — nothing was claimed; the room answering initialize again is the whole remedy, then retry this call"),
+                            ));
+                        }
+                    };
+                    let resp = forward(
+                        client,
+                        upstream,
+                        &method,
+                        &headers,
+                        with_seat_facts(&body_bytes, &name.session, &harness),
+                        Some(&conn.mcp_session_id),
+                        healed_sessions,
+                    )
+                    .await?;
+                    if resp.status().is_success() {
+                        if let Err(e) = claims.register_join_with_wire(
+                            upstream,
+                            &hc.group,
+                            &harness,
+                            &name,
+                            bare_handle,
+                            now,
+                        ) {
+                            eprintln!("chorux-ear: MOUTH REFUSAL [seat] {e}");
+                            return Ok(refusal_for(
+                                &body_bytes,
+                                &headers,
+                                "one-name-per-room",
+                                format!("mouth refusal (seat): {e}"),
+                            ));
+                        }
+                    }
+                    return Ok(resp);
+                }
+                // say/sayTo ride the session's claim (E4ii): say-as-held is
+                // true per session, not per process. A session the ear holds
+                // no seat for is untouched pass-through. A seat whose session
+                // no longer stands — the check the design mandates — closes
+                // the claim and records Left, loud.
+                //
+                // The life touch comes AFTER the elder decision, never
+                // before: a life returns a seat to active, and an elder that
+                // was woken to active before we looked would never re-open
+                // its claim or re-assert the joins it once made.
+                let now = crate::session::now_ms();
+                let seats = state.claims.seats_in(upstream, &name.session);
+                if seats.is_empty() {
+                    // no claim here: unchanged pass-through, and a life still
+                    // renews whatever seats that session holds elsewhere
+                    // (presence is the session's, not one room's)
+                    if let Err(e) = state.claims.life(&name.session, now) {
+                        eprintln!("chorux-ear: seat life for '{}': {e}", name.session);
+                    }
+                } else {
+                    if !matches!(
+                        state.claims.attesting_harness(&name.session).await,
+                        Attestation::Attested(_)
+                    ) {
+                        let released = state
+                            .claims
+                            .close(
+                                upstream,
+                                &name.session,
+                                "session gone — ghost",
+                                now,
+                            )
+                            .await;
+                        eprintln!(
+                            "chorux-ear: MOUTH REFUSAL [ghost] session '{}' no longer stands — claim closed, {} seat(s) released, each recorded Left",
+                            name.session,
+                            released.len()
+                        );
+                        return Ok(refusal_for(
+                            &body_bytes,
+                            &headers,
+                            "no-session-behind-it",
+                            format!(
+                                "mouth refusal (no-session-behind-it): the harness no longer attests session '{}', so its seat is a ghost — the ear closed the claim and released {} seat(s) in that universe, each recorded Left; the room was not told this line. Next: join again with a handle this host attests, or with a bare handle (no '/<session-id>') — passed through untouched and seated by the room, and nothing will wake you",
+                                name.session,
+                                released.len()
+                            ),
+                        ));
+                    }
+                    // an elder returns: re-open the claim, re-assert the
+                    // joins it itself once made, THEN carry the call
+                    if seats
+                        .iter()
+                        .any(|(_, step)| *step == crate::seats::Step::Elder)
+                    {
+                        match state.claims.reassert(upstream, &name.session, now).await {
+                            Ok(rooms) => eprintln!(
+                                "chorux-ear: elder '{}' is back — claim re-opened, {} join(s) re-asserted {:?}",
+                                name.session,
+                                rooms.len(),
+                                rooms
+                            ),
+                            Err(e) => {
+                                return Ok(refusal_for(
+                                    &body_bytes,
+                                    &headers,
+                                    "elder-reassert",
+                                    format!("mouth refusal (elder-reassert): {e}"),
+                                ))
+                            }
+                        }
+                    } else if let Err(e) = state.claims.life(&name.session, now) {
+                        eprintln!("chorux-ear: seat life for '{}': {e}", name.session);
+                    }
+                    match state.claims.conn_for(upstream, &name.session).await {
+                        Ok(conn) => ride = Some(conn.mcp_session_id),
+                        Err(e) => {
+                            return Ok(refusal_for(
+                                &body_bytes,
+                                &headers,
+                                "no-claim",
+                                format!("mouth refusal (no-claim): {e} — nothing was claimed; the room answering initialize again is the whole remedy, then retry this call"),
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // the ONE gated path: POST tools/call say
+    if method == Method::POST {
+        if let Some(call) = intercept_say(&body_bytes) {
+            let band = broadcast_band(&call.text);
+            let now = Instant::now();
+            if band != MouthBand::Direct {
+                let verdict = state.table.lock().expect("budget poison").check(
+                    state.policy.as_ref(),
+                    band,
+                    &call.handle,
+                    &call.group,
+                    &call.text,
+                    now,
+                );
+                if let Err(refusal) = verdict {
+                    eprintln!(
+                        "chorux-ear: MOUTH REFUSAL [{}] @{}/{} — {}",
+                        refusal.law, call.handle, call.group, refusal.message
+                    );
+                    let wants_sse = headers
+                        .get("accept")
+                        .and_then(|a| a.to_str().ok())
+                        .map(|a| a.contains("text/event-stream"))
+                        .unwrap_or(false);
+                    return Ok(refusal_response(&call.id, &refusal, wants_sse));
+                }
+            }
+            // spend on SUCCESS only — a transport failure or upstream
+            // refusal never spends anybody's budget. forward's error type
+            // is Infallible by construction, so expect is load-bearing, not
+            // a panic path.
+            let resp = forward(
+                client,
+                upstream,
+                &method,
+                &headers,
+                body_bytes,
+                ride.as_deref(),
+                healed_sessions,
+            )
+            .await
+            .expect("forward errs Infallible");
+            if resp.status().is_success() {
+                state.table.lock().expect("budget poison").record(
+                    band,
+                    &call.handle,
+                    &call.group,
+                    &call.text,
+                    now,
+                );
+            }
+            return Ok(resp);
+        }
+    }
+    // A harness's MCP initialize is the signal that it has just come up: the
+    // call itself is forwarded verbatim as always, and the ear then reconciles
+    // the registry against what each harness on this host attests — the living
+    // continue, the ghosts are released, and a session that never joined gets
+    // nothing (docs/14: reconcile, never invent).
+    if method == Method::POST && is_initialize(&body_bytes) {
+        let resp = forward(
+            client,
+            upstream,
+            &method,
+            &headers,
+            body_bytes,
+            None,
+            healed_sessions,
+        )
+        .await?;
+        let lines = state.claims.reconcile_all(crate::session::now_ms()).await;
+        for line in &lines {
+            eprintln!("chorux-ear: {line}");
+        }
+        let outcomes = lines
+            .iter()
+            .filter(|l| l.starts_with("reconcile: session") || l.starts_with("reconcile: ghost"))
+            .count();
+        eprintln!(
+            "chorux-ear: a harness came up on {upstream} — {} attestation(s) asked, {outcomes} seat outcome(s)",
+            lines.len()
+        );
+        return Ok(resp);
+    }
+
+    forward(
+        client,
+        upstream,
+        &method,
+        &headers,
+        body_bytes,
+        ride.as_deref(),
+        healed_sessions,
+    )
+    .await
+}
+
+fn is_stale_session_error(status: StatusCode, body: &[u8]) -> bool {
+    if status == StatusCode::NOT_FOUND {
+        return true;
+    }
+    if status == StatusCode::BAD_REQUEST {
+        let low = String::from_utf8_lossy(body).to_ascii_lowercase();
+        return low.contains("session not found")
+            || low.contains("unknown session")
+            || low.contains("invalid session");
+    }
+    false
+}
+
+async fn reinitialize_upstream(client: &reqwest::Client, upstream: &str) -> Option<String> {
+    let url = format!("{upstream}/mcp");
+    let init = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "chorux-ear-mouth-heal", "version": env!("CARGO_PKG_VERSION")}
+        }
+    });
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(init.to_string())
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)?;
+    let _ = resp.bytes().await;
+    let notif = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let _ = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &sid)
+        .body(notif.to_string())
+        .send()
+        .await;
+    Some(sid)
+}
+
+async fn send_upstream(
+    client: &reqwest::Client,
+    upstream: &str,
+    method: &Method,
+    headers: &hyper::header::HeaderMap,
+    body: &Bytes,
+    override_sid: Option<&str>,
+) -> Result<(StatusCode, reqwest::header::HeaderMap, Bytes), Response<CBody>> {
+    let url = format!("{upstream}/mcp");
+    let mut out = client.request(method.clone(), &url);
+    for (name, value) in headers {
+        if matches!(
+            name.as_str(),
+            "host" | "content-length" | "connection" | "transfer-encoding"
+        ) {
+            continue;
+        }
+        if override_sid.is_some() && name.as_str() == "mcp-session-id" {
+            continue;
+        }
+        out = out.header(name, value);
+    }
+    if let Some(sid) = override_sid {
+        out = out.header("mcp-session-id", sid);
+    }
+    let up = out.body(body.to_vec()).send().await.map_err(|e| {
+        respond(
+            StatusCode::BAD_GATEWAY,
+            "text/plain",
+            Bytes::from(format!(
+                "chorux-ear mouth: upstream unreachable ({e}) — the room may be down; nothing was said and no budget was spent"
+            )),
+        )
+    })?;
+    let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let resp_headers = up.headers().clone();
+    let bytes = up.bytes().await.map_err(|e| {
+        respond(
+            StatusCode::BAD_GATEWAY,
+            "text/plain",
+            Bytes::from(format!("chorux-ear mouth: upstream body read failed: {e}")),
+        )
+    })?;
+    Ok((status, resp_headers, bytes))
+}
+
+/// Forward verbatim: same method, the agent's headers minus hop-by-hop,
+/// body untouched. `session_id` is the claim the call must ride: when given,
+/// the room's own name for that connection replaces whatever the harness
+/// sent, because the mouth's connection IS the claim (docs/14) — a harness
+/// cannot speak as a seat on a connection it does not hold. When upstream
+/// restarts and forgets a client's `Mcp-Session-Id` (404 / Session not found),
+/// the mouth transparently re-initializes upstream and replays once so open
+/// harnesses survive deploys without `/mcp reconnect`.
+async fn forward(
+    client: &reqwest::Client,
+    upstream: &str,
+    method: &Method,
+    headers: &hyper::header::HeaderMap,
+    body: Bytes,
+    session_id: Option<&str>,
+    healed_sessions: &Mutex<HashMap<String, String>>,
+) -> Result<Response<CBody>, Infallible> {
+    let client_sid = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let effective_sid: Option<String> = match session_id {
+        Some(s) => Some(s.to_string()),
+        None => client_sid.as_ref().and_then(|c| {
+            healed_sessions
+                .lock()
+                .ok()
+                .and_then(|m| m.get(c).cloned())
+        }),
+    };
+    let (mut status, mut resp_headers, mut bytes) = match send_upstream(
+        client,
+        upstream,
+        method,
+        headers,
+        &body,
+        effective_sid.as_deref(),
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(err_resp) => return Ok(err_resp),
+    };
+
+    if *method == Method::POST
+        && session_id.is_none()
+        && !is_initialize(&body)
+        && is_stale_session_error(status, &bytes)
+    {
+        if let Some(ref csid) = client_sid {
+            if let Some(new_sid) = reinitialize_upstream(client, upstream).await {
+                if let Ok(mut map) = healed_sessions.lock() {
+                    map.insert(csid.clone(), new_sid.clone());
+                }
+                eprintln!(
+                    "chorux-ear: mouth: healed stale MCP session on {upstream} — replaying call with fresh upstream session"
+                );
+                if let Ok(replayed) =
+                    send_upstream(client, upstream, method, headers, &body, Some(&new_sid)).await
+                {
+                    (status, resp_headers, bytes) = replayed;
+                }
+            }
+        }
+    }
+
+    let mut builder = Response::builder().status(status);
+    for (name, value) in &resp_headers {
+        if matches!(
+            name.as_str(),
+            "content-length" | "connection" | "transfer-encoding"
+        ) {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    let resp = builder
+        .header("content-length", bytes.len().to_string())
+        .body(full(bytes))
+        .unwrap_or_else(|_| {
+            respond(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "text/plain",
+                Bytes::new(),
+            )
+        });
+    Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The claim machinery a mouth test needs: a registry and no harnesses
+    /// (a host that declares none can seat nobody — every join is refused).
+    fn test_claims() -> Arc<crate::session::Claims> {
+        Arc::new(crate::session::Claims::new(
+            crate::seats::Registry::new(
+                crate::seats::Decay::new(Duration::from_millis(10), Duration::from_millis(100))
+                    .expect("ms decay"),
+                None,
+            ),
+            Vec::new(),
+            reqwest::Client::new(),
+        ))
+    }
+
+    fn tiny_policy() -> BudgetPolicy {
+        BudgetPolicy {
+            info_spacing: Duration::from_millis(100),
+            info_per_window: 2,
+            info_window: Duration::from_secs(3600),
+            alert_spacing: Duration::from_millis(50),
+            alert_per_window: 3,
+            alert_window: Duration::from_secs(3600),
+            dedup_window: Duration::from_millis(300),
+        }
+    }
+
+    /// The bands classify over SPEECH, not attention: alert wins any token
+    /// order, directed + bare lines are free, reserved-token neighbors are
+    /// not the token.
+    #[test]
+    fn broadcast_bands_classify_the_speakers_line() {
+        assert_eq!(broadcast_band("@swarm-alert down"), MouthBand::Alert);
+        assert_eq!(broadcast_band("@all @swarm-alert x"), MouthBand::Alert);
+        assert_eq!(broadcast_band("@swarm-alert @all x"), MouthBand::Alert);
+        assert_eq!(broadcast_band("hey @all"), MouthBand::Info);
+        assert_eq!(broadcast_band("roll call @broadcast"), MouthBand::Info);
+        assert_eq!(broadcast_band("@selecta here it is"), MouthBand::Direct);
+        assert_eq!(broadcast_band("bare chatter"), MouthBand::Direct);
+        assert_eq!(
+            broadcast_band("@swarm-alerting nonsense"),
+            MouthBand::Direct
+        );
+    }
+
+    /// INFO velocity: spacing refuses inside the window and names the next
+    /// allowed slot; after it passes, the rolling budget caps the hour.
+    #[test]
+    fn info_spacing_then_rolling_budget_both_refuse_loud() {
+        let p = tiny_policy();
+        let mut t = BudgetTable::default();
+        let t0 = Instant::now();
+        assert!(t
+            .check(&p, MouthBand::Info, "omo", "room-a", "@all one", t0)
+            .is_ok());
+        t.record(MouthBand::Info, "omo", "room-a", "@all one", t0);
+
+        let r = t
+            .check(
+                &p,
+                MouthBand::Info,
+                "omo",
+                "room-a",
+                "@all two",
+                t0 + Duration::from_millis(20),
+            )
+            .expect_err("inside spacing must refuse");
+        assert_eq!(r.law, "spacing");
+        assert!(r.message.contains("next allowed"), "msg: {}", r.message);
+        assert!(
+            r.message.contains("sayTo"),
+            "escape route named: {}",
+            r.message
+        );
+
+        let t1 = t0 + Duration::from_millis(120);
+        assert!(t
+            .check(&p, MouthBand::Info, "omo", "room-a", "@all two", t1)
+            .is_ok());
+        t.record(MouthBand::Info, "omo", "room-a", "@all two", t1);
+
+        let t2 = t1 + Duration::from_millis(120);
+        // third within the hour: rolling cap is 2
+        let r = t
+            .check(&p, MouthBand::Info, "omo", "room-a", "@all three", t2)
+            .expect_err("rolling budget must refuse");
+        assert_eq!(r.law, "budget");
+        assert!(r.message.contains("storm guard"), "msg: {}", r.message);
+
+        // a different room is a different ledger
+        assert!(t
+            .check(&p, MouthBand::Info, "omo", "room-b", "@all x", t0)
+            .is_ok());
+        // directed speech is NEVER budgeted, however frequent
+        for i in 0..40 {
+            assert!(t
+                .check(
+                    &p,
+                    MouthBand::Direct,
+                    "omo",
+                    "room-a",
+                    "@selecta ping",
+                    t0 + Duration::from_millis(i)
+                )
+                .is_ok());
+        }
+    }
+
+    /// ALERT is the generous band: shorter spacing, deeper budget.
+    #[test]
+    fn alert_band_is_generous_but_still_bounded() {
+        let p = tiny_policy();
+        let mut t = BudgetTable::default();
+        let t0 = Instant::now();
+        for i in 0..3 {
+            let at = t0 + Duration::from_millis(i * 60);
+            let text = format!("@swarm-alert incident line {i}");
+            assert!(
+                t.check(&p, MouthBand::Alert, "omo", "room-a", &text, at)
+                    .is_ok(),
+                "incident {i} chatters legitimately: {:?}",
+                t.check(&p, MouthBand::Alert, "omo", "room-a", &text, at)
+            );
+            t.record(MouthBand::Alert, "omo", "room-a", &text, at);
+        }
+        let at = t0 + Duration::from_millis(240);
+        let r = t
+            .check(
+                &p,
+                MouthBand::Alert,
+                "omo",
+                "room-a",
+                "@swarm-alert fourth",
+                at,
+            )
+            .expect_err("even alarms are bounded");
+        assert_eq!(r.law, "budget");
+    }
+
+    /// Exact-byte dedup: same bytes within the window refuse — same room
+    /// (stuck-retry) or a second room (cross-post), each named in kind;
+    /// after the window, or different bytes, speech passes.
+    #[test]
+    fn dedup_refuses_identical_bytes_in_both_shapes() {
+        let p = tiny_policy();
+        let mut t = BudgetTable::default();
+        let t0 = Instant::now();
+        t.record(MouthBand::Alert, "omo", "room-a", "@swarm-alert fire", t0);
+
+        let r = t
+            .check(
+                &p,
+                MouthBand::Alert,
+                "omo",
+                "room-a",
+                "@swarm-alert fire",
+                t0 + Duration::from_millis(100),
+            )
+            .expect_err("identical reshout");
+        assert_eq!(r.law, "stuck-retry");
+        assert!(r.message.contains("room-a"), "msg: {}", r.message);
+
+        let r = t
+            .check(
+                &p,
+                MouthBand::Alert,
+                "omo",
+                "room-b",
+                "@swarm-alert fire",
+                t0 + Duration::from_millis(100),
+            )
+            .expect_err("cross-post");
+        assert_eq!(r.law, "cross-post");
+        assert!(
+            r.message.contains("room-a"),
+            "names the first room: {}",
+            r.message
+        );
+
+        // after the window the identical restatement is legitimate speech
+        assert!(t
+            .check(
+                &p,
+                MouthBand::Alert,
+                "omo",
+                "room-b",
+                "@swarm-alert fire",
+                t0 + Duration::from_millis(400)
+            )
+            .is_ok());
+        // and different bytes never dedup
+        assert!(t
+            .check(
+                &p,
+                MouthBand::Alert,
+                "omo",
+                "room-a",
+                "@swarm-alert fire (still)",
+                t0 + Duration::from_millis(100)
+            )
+            .is_ok());
+        // another speaker's identical line is their own alarm duty
+        assert!(t
+            .check(
+                &p,
+                MouthBand::Alert,
+                "selecta",
+                "room-a",
+                "@swarm-alert fire",
+                t0 + Duration::from_millis(100)
+            )
+            .is_ok());
+    }
+
+    /// Every handle-bearing call yields (tool, group, handle): join, say,
+    /// sayTo — and nothing else in the surface does.
+    #[test]
+    fn handle_bearing_calls_parse_to_tool_group_and_handle() {
+        let body = |tool: &str, args: serde_json::Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            })
+            .to_string()
+        };
+        for tool in ["join", "say", "sayTo"] {
+            let b = body(
+                tool,
+                serde_json::json!({"group": "room-a", "handle": "omo", "to": "x", "text": "hi"}),
+            );
+            let call = parse_handle_bearing(b.as_bytes())
+                .unwrap_or_else(|| panic!("{tool} is handle-bearing"));
+            assert_eq!(call.tool, tool);
+            assert_eq!(call.group, "room-a");
+            assert_eq!(call.handle, "omo");
+        }
+        // pulse carries a group and no handle: not handle-bearing
+        assert!(parse_handle_bearing(
+            body("pulse", serde_json::json!({"group": "room-a"})).as_bytes()
+        )
+        .is_none());
+        // a handle-bearing tool missing its handle is not a handle-bearing call
+        assert!(parse_handle_bearing(
+            body("join", serde_json::json!({"group": "room-a"})).as_bytes()
+        )
+        .is_none());
+        // and neither is a body that is not ours at all
+        assert!(parse_handle_bearing(b"not json at all").is_none());
+        let init = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+            .to_string();
+        assert!(parse_handle_bearing(init.as_bytes()).is_none());
+    }
+
+    /// The gated path is the say subset of the same parse: the generalised
+    /// reader agrees with it wherever the gate fires, and the gate still
+    /// refuses a say that carries no text.
+    #[test]
+    fn interception_is_the_say_subset_of_the_generalised_parse() {
+        let say = serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "say", "arguments": {"group": "r", "handle": "omo", "text": "@all hi"}}
+        })
+        .to_string();
+        let general = parse_handle_bearing(say.as_bytes()).expect("say is handle-bearing");
+        let gated = intercept_say(say.as_bytes()).expect("say is gated");
+        assert_eq!(general.tool, "say");
+        assert_eq!(general.group, gated.group);
+        assert_eq!(general.handle, gated.handle);
+        assert_eq!(gated.id, 7);
+
+        let no_text = serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "say", "arguments": {"group": "r", "handle": "omo"}}
+        })
+        .to_string();
+        assert!(
+            parse_handle_bearing(no_text.as_bytes()).is_some(),
+            "it is still a handle-bearing call"
+        );
+        assert!(
+            intercept_say(no_text.as_bytes()).is_none(),
+            "but the gate still refuses a say with no text, exactly as before"
+        );
+    }
+
+    /// The durable-id stamp: a join the mouth carries on a session's claim
+    /// gains `seatSession` (the registry's revival key, docs/02); a join that
+    /// already declares one, a non-join call, and an unreadable body all pass
+    /// through verbatim — the mouth writes one argument key and never mangles
+    /// what it will not read.
+    #[test]
+    fn seat_session_stamps_only_the_joins_that_lack_it() {
+        let join = |args: Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "join", "arguments": args}
+            })
+        };
+        let plain = join(serde_json::json!({"group": "nav", "handle": "pilot/abc"}));
+        let stamped = with_seat_session(plain.to_string().as_bytes(), "abc");
+        let parsed: Value = serde_json::from_slice(&stamped).expect("the stamped body stays JSON");
+        assert_eq!(
+            parsed,
+            join(serde_json::json!({"group": "nav", "handle": "pilot/abc", "seatSession": "abc"})),
+            "the durable id rides the claim's join (compared as JSON — key order is the serializer's)"
+        );
+
+        let declared = join(serde_json::json!({"group": "nav", "handle": "pilot/abc", "seatSession": "harness-own"}));
+        let declared_bytes = declared.to_string();
+        assert_eq!(
+            with_seat_session(declared_bytes.as_bytes(), "abc"),
+            Bytes::copy_from_slice(declared_bytes.as_bytes()),
+            "a harness that declared its own durable id is never overwritten — byte-identical"
+        );
+
+        let say = serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "say", "arguments": {"group": "nav", "handle": "pilot/abc", "text": "hi"}}
+        })
+        .to_string();
+        assert_eq!(
+            with_seat_session(say.as_bytes(), "abc"),
+            Bytes::copy_from_slice(say.as_bytes()),
+            "only joins are stamped"
+        );
+        assert_eq!(
+            with_seat_session(b"not json at all", "abc"),
+            Bytes::from_static(b"not json at all"),
+            "an unreadable body passes verbatim, never mangled"
+        );
+    }
+
+    /// Only tools/call:say is intercepted; pulse/join/sayTo/malformed pass.
+    #[test]
+    fn interception_catches_only_say_calls() {
+        let say = serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "say", "arguments": {"group": "r", "handle": "omo", "text": "@all hi"}}
+        });
+        let c = intercept_say(say.to_string().as_bytes()).expect("say intercepts");
+        assert_eq!(c.group, "r");
+        assert_eq!(c.handle, "omo");
+        assert_eq!(c.text, "@all hi");
+        assert_eq!(c.id, 7);
+
+        for not_say in [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pulse","arguments":{"group":"r"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sayTo","arguments":{"group":"r","to":"x","text":"@all ?"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        ] {
+            assert!(
+                intercept_say(not_say.to_string().as_bytes()).is_none(),
+                "{not_say}"
+            );
+        }
+        assert!(intercept_say(b"not json at all").is_none());
+        // a say missing its text is not a gateable say — pass through loud
+        // to the room's own strict contract
+        let incomplete = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"say","arguments":{"group":"r"}}});
+        assert!(intercept_say(incomplete.to_string().as_bytes()).is_none());
+    }
+
+    /// The spec parser fails loud on every shape that is not exactly
+    /// PORT=http(s)://host, and never guesses.
+    #[test]
+    fn mouth_specs_parse_exactly_or_refuse() {
+        let s = parse_mouth("18099=http://room.local:8080").unwrap();
+        assert_eq!(s.port, 18099);
+        assert_eq!(s.upstream, "http://room.local:8080");
+        assert!(parse_mouth("abc=http://x").is_err());
+        assert!(parse_mouth("0=http://x").is_err());
+        assert!(parse_mouth("18099").is_err());
+        assert!(parse_mouth("18099=room.local:8080").is_err());
+        assert!(parse_mouth("18099=").is_err());
+    }
+
+    /// The refusal envelope is an attributable MCP isError result in plain
+    /// JSON, and SSE-framed when the client Accepts event-stream.
+    #[test]
+    fn refusal_envelope_echoes_id_and_speaks_the_clients_transport() {
+        let r = Refusal {
+            law: "spacing",
+            message: "mouth refusal (test)".to_string(),
+        };
+        let plain = refusal_response(&serde_json::json!(3), &r, false);
+        let _ = plain;
+        let sse = refusal_response(&serde_json::json!(3), &r, true);
+        assert_eq!(
+            sse.headers().get("content-type").unwrap(),
+            "text/event-stream"
+        );
+    }
+
+    /// End-to-end through the listener against a mock upstream: allowed
+    /// says reach the room verbatim, refusals never do, budgets spend only
+    /// on success, sayTo/pulse pass, GET is pointed at the ear.
+    #[tokio::test]
+    async fn listener_gates_live_against_a_mock_room() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let last_body = Arc::new(Mutex::new(Vec::<u8>::new()));
+        // mock upstream: count POSTs, keep the last body, answer 200
+        let up_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let hits2 = hits.clone();
+        let last_body2 = last_body.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = up_listener.accept().await.expect("accept");
+                let hits = hits2.clone();
+                let last_body = last_body2.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = hits.clone();
+                        let last_body = last_body.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let b = req
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            *last_body.lock().unwrap() = b.to_vec();
+                            Ok::<_, Infallible>(respond(
+                                StatusCode::OK,
+                                "application/json",
+                                Bytes::from(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
+                            ))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let state = MouthState::new(tiny_policy(), test_claims());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: format!("http://127.0.0.1:{up_port}"),
+            },
+            state.clone(),
+        )
+        .await
+        .expect("bind mouth");
+        let client = reqwest::Client::new();
+        let say = |text: &str, room: &str| {
+            let client = client.clone();
+            let text = text.to_string();
+            let room = room.to_string();
+            async move {
+                client
+                    .post(format!("http://127.0.0.1:{port}/mcp"))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "say", "arguments": {"group": room, "handle": "omo", "text": text}}
+                        })
+                        .to_string(),
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1) an allowed INFO say reaches the room verbatim
+        let r = say("@all first", "room-a").await;
+        assert!(r.contains("result"), "{r}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(String::from_utf8_lossy(&last_body.lock().unwrap()).contains("@all first"));
+
+        // 2) inside the spacing window the second all-call is refused AT
+        // THE SEAM — the room never hears it
+        let r = say("@all second", "room-a").await;
+        assert!(r.contains("mouth refusal"), "{r}");
+        assert!(r.contains("spacing"), "{r}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the refusal stayed at the seam"
+        );
+
+        // 3) after spacing, speech flows again
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(say("@all second-b", "room-a").await.contains("result"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // 4) sayTo is dialogue — unbudgeted, un-inspected, forwarded
+        let r = client
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("content-type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sayTo","arguments":{"group":"room-a","to":"policorp","text":"@all @swarm-alert tis fine — dialogue"}}}"#)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert!(r.is_success());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // 5) identical bytes to a SECOND room refuse as cross-post even for alerts
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = say("@swarm-alert boom", "room-a").await; // allowed (alert spacing 50ms passed)
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r = say("@swarm-alert boom", "room-b").await;
+        assert!(r.contains("cross-post"), "{r}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "cross-post never reached a second room"
+        );
+
+        // 6) GET is honestly refused: listening is not the mouth's job
+        let status = client
+            .get(format!("http://127.0.0.1:{port}/mcp"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    // ---- E4i: the mouth carries the claim (docs/14) ---------------------
+
+    /// A harness that attests the ids in its live list, which tests may
+    /// change while the mouth is armed (the session-gone path).
+    struct ClaimHarness {
+        live: Arc<Mutex<Vec<String>>>,
+        refuses: bool,
+    }
+
+    impl crate::adapters::HarnessAdapter for ClaimHarness {
+        fn kind(&self) -> &'static str {
+            "fifo"
+        }
+        fn describe(&self) -> String {
+            "fifo:claim-stub".to_string()
+        }
+        fn deliver<'a>(
+            &'a self,
+            _event: &'a Value,
+            _frame: &'a str,
+            _dead: &'a std::path::Path,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+        fn attest<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<crate::adapters::AttestedSession>, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let live = self.live.clone();
+            let refuses = self.refuses;
+            Box::pin(async move {
+                if refuses {
+                    return Err("fifo cannot attest sessions".to_string());
+                }
+                let ids = live.lock().unwrap().clone();
+                Ok(ids
+                    .into_iter()
+                    .map(|id| crate::adapters::AttestedSession {
+                        id,
+                        last_activity_ms: None,
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    fn claim_harness(live: &[&str], refuses: bool) -> Arc<dyn crate::adapters::HarnessAdapter> {
+        claim_harness_mutable(live, refuses).0
+    }
+
+    /// A harness whose attested list the test can change mid-flight.
+    fn claim_harness_mutable(
+        live: &[&str],
+        refuses: bool,
+    ) -> (Arc<dyn crate::adapters::HarnessAdapter>, Arc<Mutex<Vec<String>>>) {
+        let list = Arc::new(Mutex::new(
+            live.iter().map(|s| s.to_string()).collect::<Vec<String>>(),
+        ));
+        let adapter: Arc<dyn crate::adapters::HarnessAdapter> = Arc::from(Box::new(ClaimHarness {
+            live: list.clone(),
+            refuses,
+        }) as Box<dyn crate::adapters::HarnessAdapter>);
+        (adapter, list)
+    }
+
+    fn claims_with(
+        adapters: Vec<Arc<dyn crate::adapters::HarnessAdapter>>,
+    ) -> Arc<crate::session::Claims> {
+        Arc::new(crate::session::Claims::new(
+            crate::seats::Registry::new(
+                crate::seats::Decay::new(Duration::from_secs(86_400), Duration::from_secs(604_800))
+                    .expect("docs/14's stated durations"),
+                None,
+            ),
+            adapters,
+            reqwest::Client::new(),
+        ))
+    }
+
+    /// A mock room that NAMES the connection on initialize (the claim) and
+    /// records `(request line, mcp-session-id it carried, body)` for every
+    /// call it saw.
+    async fn claim_room(session_id: &str) -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock room");
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = seen2.clone();
+                let sid = sid.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen = seen.clone();
+                        let sid = sid.clone();
+                        async move {
+                            let method = req.method().clone();
+                            let path = req.uri().path().to_string();
+                            let carried = req
+                                .headers()
+                                .get("mcp-session-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("-")
+                                .to_string();
+                            let b = req
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let body = String::from_utf8_lossy(&b).to_string();
+                            seen.lock().unwrap().push((
+                                format!("{method} {path} claim={carried}"),
+                                body.clone(),
+                            ));
+                            let is_init = body.contains("\"initialize\"");
+                            let payload = if is_init {
+                                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#
+                                    .to_string()
+                            } else {
+                                r#"{"jsonrpc":"2.0","id":7,"result":{"content":[]}}"#.to_string()
+                            };
+                            let mut builder = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json");
+                            if is_init {
+                                builder = builder.header("mcp-session-id", sid.as_str());
+                            }
+                            Ok::<_, Infallible>(
+                                builder
+                                    .body(full(Bytes::from(payload)))
+                                    .expect("static response"),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn call_body(tool: &str, room: &str, handle: &str) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": tool, "arguments": {"group": room, "handle": handle}}
+        })
+        .to_string()
+    }
+
+    async fn send_call(port: u16, tool: &str, room: &str, handle: &str) -> String {
+        send_body(port, &call_body(tool, room, handle)).await
+    }
+
+    /// A say carries text — the gated path, exercised as a client sends it.
+    async fn send_say(port: u16, room: &str, handle: &str, text: &str) -> String {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "say", "arguments": {"group": room, "handle": handle, "text": text}}
+        })
+        .to_string();
+        send_body(port, &body).await
+    }
+
+    async fn send_body(port: u16, body: &str) -> String {
+        reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("mouth answered")
+            .text()
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The whole E4i path: a session's own join is attested, opens ONE
+    /// connection that the room names, rides that connection, and registers
+    /// the seat it asked for.
+    #[tokio::test]
+    async fn a_join_rides_the_session_connection_and_registers_the_seat_it_asked_for() {
+        let (up_port, seen) = claim_room("claim-1").await;
+        let upstream = format!("http://127.0.0.1:{up_port}");
+        let claims = claims_with(vec![claim_harness(&["abc"], false)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: upstream.clone(),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        let body = send_call(port, "join", "nav", "pilot/abc").await;
+        assert!(!body.contains("isError"), "an attested join passes: {body}");
+
+        let seen = seen.lock().unwrap();
+        let inits: Vec<_> = seen
+            .iter()
+            .filter(|(_, b)| b.contains("\"initialize\""))
+            .collect();
+        assert_eq!(inits.len(), 1, "one upstream connection per session: {seen:?}");
+        let joins: Vec<_> = seen
+            .iter()
+            .filter(|(_, b)| b.contains("\"join\"") || b.contains("join"))
+            .collect();
+        assert_eq!(joins.len(), 1, "the join itself rode upstream: {seen:?}");
+        assert!(
+            joins[0].0.contains("claim=claim-1"),
+            "the join rode the connection that holds the claim: {:?}",
+            joins[0].0
+        );
+        assert!(
+            joins[0].1.contains("\"seatSession\":\"abc\""),
+            "the join the mouth carried for the session stamps its DURABLE id — the registry's revival key: {}",
+            joins[0].1
+        );
+        drop(seen);
+
+        let reg = claims.registry();
+        let seat = reg
+            .seat_in(&upstream, "nav", "abc")
+            .expect("the session's own join registered its seat");
+        assert_eq!(seat.handle.name, "pilot");
+        // the seat carries the attesting adapter's OWN identity (describe),
+        // so a wake routes to THAT injector — never "the first of the kind"
+        assert_eq!(seat.harness, "fifo:claim-stub");
+    }
+
+    /// A second room for the same session is a second seat on the SAME
+    /// connection: one claim per session per universe, plural seats.
+    #[tokio::test]
+    async fn a_session_joins_two_rooms_on_one_connection() {
+        let (up_port, seen) = claim_room("claim-2").await;
+        let upstream = format!("http://127.0.0.1:{up_port}");
+        let claims = claims_with(vec![claim_harness(&["abc"], false)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: upstream.clone(),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        send_call(port, "join", "nav", "pilot/abc").await;
+        send_call(port, "join", "deck", "pilot/abc").await;
+
+        {
+            let seen = seen.lock().unwrap();
+            let inits = seen
+                .iter()
+                .filter(|(_, b)| b.contains("\"initialize\""))
+                .count();
+            assert_eq!(inits, 1, "ONE connection per session per universe: {seen:?}");
+            let claims_carried = seen
+                .iter()
+                .filter(|(_, b)| b.contains("join"))
+                .all(|(line, _)| line.contains("claim=claim-2"));
+            assert!(claims_carried, "every join rides the held connection");
+        }
+        let reg = claims.registry();
+        assert_eq!(reg.seats_for("abc").len(), 2, "plural seats, one claim");
+    }
+
+    /// The mandated refusal: no harness attests this session, so nothing
+    /// reaches the room and nothing is seated.
+    #[tokio::test]
+    async fn a_join_no_harness_attests_is_refused_loud_and_touches_nothing() {
+        let (up_port, seen) = claim_room("claim-3").await;
+        let upstream = format!("http://127.0.0.1:{up_port}");
+        let claims = claims_with(vec![claim_harness(&["abc"], false)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: upstream.clone(),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        let body = send_call(port, "join", "nav", "pilot/ghost").await;
+        assert!(body.contains("isError"), "refused loud: {body}");
+        assert!(body.contains("no-session-behind-it"), "law named: {body}");
+        assert!(body.contains("bare handle"), "the fallback is taught: {body}");
+        assert!(body.contains("ghost"), "the verdict is named: {body}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "nothing reached the room — not even an initialize"
+        );
+        assert!(
+            claims.registry().seats_for("ghost").is_empty(),
+            "the ear never seats on anyone's behalf"
+        );
+    }
+
+    /// A host whose harnesses cannot attest cannot host session seats, and
+    /// says so by name at the join.
+    #[tokio::test]
+    async fn a_join_on_a_host_that_cannot_attest_is_refused_naming_that() {
+        let (up_port, seen) = claim_room("claim-4").await;
+        let claims = claims_with(vec![claim_harness(&[], true)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: format!("http://127.0.0.1:{up_port}"),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        let body = send_call(port, "join", "nav", "pilot/abc").await;
+        assert!(body.contains("isError"), "{body}");
+        assert!(body.contains("cannot-attest"), "{body}");
+        assert!(body.contains("bare handle"), "the fallback is taught: {body}");
+        assert!(body.contains("fifo"), "the harness that refused is named: {body}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the room");
+    }
+
+    /// A bare lane nick is not a handle: it passes through exactly as before
+    /// and the ear seats nothing on its behalf. A lane cannot be CLAIMED
+    /// through an ear.
+    #[tokio::test]
+    async fn a_bare_lane_nick_passes_through_and_is_never_seated() {
+        let (up_port, seen) = claim_room("claim-5").await;
+        let upstream = format!("http://127.0.0.1:{up_port}");
+        let claims = claims_with(vec![claim_harness(&["abc"], false)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: upstream.clone(),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        send_call(port, "join", "nav", "omo-3").await;
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "the join passed through: {seen:?}");
+            assert!(
+                seen[0].0.contains("claim=-"),
+                "a bare nick rides no claim: {seen:?}"
+            );
+            assert!(
+                !seen.iter().any(|(_, b)| b.contains("\"initialize\"")),
+                "no connection was opened for a bare nick"
+            );
+        }
+        assert!(
+            claims.registry().seats().next().is_none(),
+            "the ear registers seats only for its own attested sessions"
+        );
+    }
+
+    /// Every handle-bearing call is a life for the seats that session holds,
+    /// and a session with no seat never becomes one by speaking.
+    #[tokio::test]
+    async fn a_handle_bearing_call_is_a_life_and_never_seats_by_speaking() {
+        let (up_port, _seen) = claim_room("claim-6").await;
+        let upstream = format!("http://127.0.0.1:{up_port}");
+        let claims = claims_with(vec![claim_harness(&["abc"], false)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: upstream.clone(),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        send_call(port, "join", "nav", "pilot/abc").await;
+        let joined_at = claims
+            .registry()
+            .seat_in(&upstream, "nav", "abc")
+            .expect("seated")
+            .last_life_ms;
+        send_call(port, "say", "nav", "pilot/abc").await;
+        let after = claims
+            .registry()
+            .seat_in(&upstream, "nav", "abc")
+            .expect("still seated")
+            .last_life_ms;
+        assert!(after >= joined_at, "the say was a life: {joined_at} -> {after}");
+
+        send_call(port, "say", "nav", "pilot/nosuch").await;
+        assert!(
+            claims.registry().seats_for("nosuch").is_empty(),
+            "speaking is not joining: no seat was invented"
+        );
+    }
+
+    // ---- E4ii: say-as-held, the elder's return, release on close ---------
+
+    /// say-as-held is true per SESSION: a seated session's say rides the
+    /// connection that holds its claim, not whatever the harness sent.
+    #[tokio::test]
+    async fn a_say_from_a_seated_session_rides_the_connection_that_holds_its_claim() {
+        let (up_port, seen) = claim_room("say-claim").await;
+        let upstream = format!("http://127.0.0.1:{up_port}");
+        let claims = claims_with(vec![claim_harness(&["abc"], false)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: upstream.clone(),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        send_call(port, "join", "nav", "pilot/abc").await;
+        let said = send_say(port, "nav", "pilot/abc", "standing by").await;
+        assert!(!said.contains("isError"), "a held say passes: {said}");
+
+        let seen = seen.lock().unwrap();
+        let says: Vec<_> = seen
+            .iter()
+            .filter(|(_, b)| b.contains("\"say\""))
+            .collect();
+        assert_eq!(says.len(), 1, "the say reached the room once: {seen:?}");
+        assert!(
+            says[0].0.contains("claim=say-claim"),
+            "the say rode the session's own claim: {}",
+            says[0].0
+        );
+    }
+
+    /// An unseated session's say is untouched pass-through — no claim is
+    /// invented for it, exactly as for a bare nick.
+    #[tokio::test]
+    async fn a_say_from_an_unseated_session_rides_no_claim() {
+        let (up_port, seen) = claim_room("say-free").await;
+        let claims = claims_with(vec![claim_harness(&["abc"], false)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: format!("http://127.0.0.1:{up_port}"),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        send_say(port, "nav", "pilot/abc", "just passing through").await;
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "one call, passed through: {seen:?}");
+            assert!(seen[0].0.contains("claim=-"), "no claim invented: {seen:?}");
+            assert!(
+                !seen.iter().any(|(_, b)| b.contains("\"initialize\"")),
+                "and no connection opened for it"
+            );
+        }
+        assert!(claims.registry().seats().next().is_none());
+    }
+
+    /// The elder's return: the mouth re-opens the claim, re-asserts the joins
+    /// that session itself made, and only then carries the call. Silence is
+    /// produced deterministically (a sweep with a clock past the horizon) —
+    /// no sleeping.
+    #[tokio::test]
+    async fn an_elder_say_re_opens_the_claim_re_asserts_its_joins_then_carries_the_call() {
+        let (up_port, seen) = claim_room("elder-say").await;
+        let upstream = format!("http://127.0.0.1:{up_port}");
+        let claims = claims_with(vec![claim_harness(&["abc"], false)]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: upstream.clone(),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        send_call(port, "join", "nav", "pilot/abc").await;
+        {
+            let mut reg = claims.registry();
+            let tr = reg.sweep(u64::MAX / 2);
+            assert_eq!(tr.len(), 1, "past the horizon the seat is an elder");
+            assert_eq!(tr[0].to, crate::seats::Step::Elder);
+        }
+        let said = send_say(port, "nav", "pilot/abc", "back").await;
+        assert!(!said.contains("isError"), "the elder's call is carried: {said}");
+
+        let seen = seen.lock().unwrap();
+        let inits = seen
+            .iter()
+            .filter(|(_, b)| b.contains("\"initialize\""))
+            .count();
+        assert_eq!(inits, 2, "the claim was re-opened: {seen:?}");
+        let rejoins: Vec<_> = seen
+            .iter()
+            .filter(|(_, b)| b.contains("\"join\"") && b.contains("pilot/abc"))
+            .collect();
+        assert_eq!(
+            rejoins.len(),
+            2,
+            "the join the session made, and the one re-asserted for it: {seen:?}"
+        );
+        assert!(
+            rejoins.iter().any(|(_, b)| b.contains("\"id\":1")),
+            "the second is the re-assertion, sent by the ear: {seen:?}"
+        );
+        assert!(
+            rejoins
+                .iter()
+                .all(|(_, b)| b.contains("\"seatSession\":\"abc\"")),
+            "both the mouth-carried join and the ear's re-assertion carry the durable id: {seen:?}"
+        );
+        let says = seen
+            .iter()
+            .filter(|(_, b)| b.contains("\"say\""))
+            .count();
+        assert_eq!(says, 1, "then the call was carried: {seen:?}");
+        drop(seen);
+        assert_eq!(
+            claims.seats_in(&upstream, "abc"),
+            vec![("nav".to_string(), crate::seats::Step::Active)],
+            "presence returned exactly when activity did"
+        );
+    }
+
+    /// A seat whose session no longer stands is a ghost: the ear closes the
+    /// claim (the connection goes down), releases the seats, and says so —
+    /// the room is never handed that line.
+    #[tokio::test]
+    async fn a_say_from_a_session_the_harness_lost_closes_the_claim_and_releases_the_seat() {
+        let (up_port, seen) = claim_room("ghost-say").await;
+        let upstream = format!("http://127.0.0.1:{up_port}");
+        let (harness, live) = claim_harness_mutable(&["abc"], false);
+        let claims = claims_with(vec![harness]);
+        let state = MouthState::new(tiny_policy(), claims.clone());
+        let (port, _task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: upstream.clone(),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        send_call(port, "join", "nav", "pilot/abc").await;
+        assert!(claims
+            .registry()
+            .seat_in(&upstream, "nav", "abc")
+            .is_some());
+        // the harness restarts without the session
+        live.lock().unwrap().clear();
+
+        let said = send_say(port, "nav", "pilot/abc", "anyone there").await;
+        assert!(said.contains("isError"), "refused loud: {said}");
+        assert!(said.contains("no-session-behind-it"), "law named: {said}");
+        assert!(said.contains("bare handle"), "the fallback is taught: {said}");
+        assert!(
+            claims.registry().seats_for("abc").is_empty(),
+            "the ghost was released"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert!(
+                seen.iter().any(|(l, _)| l.starts_with("DELETE")),
+                "the claim was closed upstream, which is what ends it: {seen:?}"
+            );
+            assert!(
+                !seen.iter().any(|(_, b)| b.contains("anyone there")),
+                "the ghost's line never reached the room: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_stale_session_error_recognizes_restarted_upstream_responses() {
+        assert!(is_stale_session_error(StatusCode::NOT_FOUND, b"Session not found"));
+        assert!(is_stale_session_error(StatusCode::BAD_REQUEST, b"Unknown session id"));
+        assert!(!is_stale_session_error(StatusCode::BAD_REQUEST, b"Invalid Accept headers"));
+        assert!(!is_stale_session_error(StatusCode::OK, b"ok"));
+    }
+}

@@ -1,0 +1,20 @@
+{
+  "schema": "chorux-gloss/1",
+  "declarations": [
+    { "family": "matter:", "gloss": "a legal case file — the unit everything else attaches to", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "party:", "gloss": "a participant in the matter — natural or juridical person", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "claim:", "gloss": "a Hohfeldian claim-right: one party's enforceable position against another", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "owes-duty:", "gloss": "jural correlate of a claim: the duty the target owes the holder", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "bound-by:", "gloss": "the target constrains this position — obligation or norm binding", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "against:", "gloss": "the position is asserted against the named party", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "opposes:", "gloss": "jural opposite — the two positions cannot both hold", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "correlates-to:", "gloss": "jural correlative — the mirror position that must also exist", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "exhibit:", "gloss": "a piece of evidence filed in the matter", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "evidenced-by:", "gloss": "the claim is supported by the named evidence", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "filed-in:", "gloss": "the document was filed in the named court record", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "witness:", "gloss": "a witness whose testimony bears on the matter", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "judgment:", "gloss": "a court's ruling — may overrule or be overruled", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "overruled-by:", "gloss": "this position was defeated by the named judgment", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "cites:", "gloss": "citation to authority — statute, precedent, or filing", "scope": "neurOS sys:hohfeldian-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" }
+  ]
+}

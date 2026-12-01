@@ -1,0 +1,115 @@
+spring:
+  application:
+    name: chorux
+  ai:
+    mcp:
+      server:
+        protocol: STREAMABLE
+        name: chorux
+        # @BUILD_VERSION@ is filtered in by Gradle processResources (build
+        # version is the single truth) — ConnectContractTest pins all views
+        version: @BUILD_VERSION@
+
+server:
+  port: 8080
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,roomWarm
+chorux:
+  history-limit: 500
+  # The holder-liveness window (docs/14 "What the room owes" / docs/02): a
+  # holder CONNECTION silent longer than this is released exactly as on
+  # DELETE — one Left per handle per room, through RoomRegistry.release.
+  # REQUIRED and stated, no in-code default (the history-limit precedent); an
+  # ISO-8601 duration. Shipped P7D: the room's window starts as long as the
+  # ear's horizon and shortens only once ears carry the claims and touch their
+  # connections (docs/14).
+  holder-liveness: P7D
+  # The claim window (docs/11 "No moshpits", L19): the second, shorter horizon
+  # on the same connection clock. A seat claim whose holder connection has
+  # shown no life for this long is GONE, and a competing claim releases it on
+  # the spot — claims die with their connection, so a live reconnect never
+  # waits for a reaper tick, the sweep window, or a restart. REQUIRED and
+  # stated, no in-code default; ISO-8601, and never longer than
+  # holder-liveness (refused loud). Shipped PT1H: longer than any conversation
+  # beat, so a working session is not stolen; a quiet room reaps nothing.
+  claim-window: PT1H
+  ledger:
+    # Persistence backend: `file` (default, local append-only JSONL) or `redis`
+    # (unified durable plane Redis ledger + shared SeatClaims + Pub/Sub SSE fanout for HA).
+    backend: ${CHORUX_LEDGER_BACKEND:file}
+    # Declared key (docs/02 law: the chain never moves; this only makes it
+    # durable). Empty = honest in-memory day one; set = append-only journal
+    # (fsync per sealed event, verified replay on boot, tamper refused loud).
+    dir: ${CHORUX_LEDGER_DIR:}
+  namespace:
+    # The plane's remembered namespace (docs/02): the log-derived materialized
+    # registry. One shared store per plane, this daemon the only writer; ears
+    # read and refresh via the pub/sub channel. Disabled (the shipped default)
+    # = no remembered namespace and no plane-wide duplicate law; enabling makes
+    # plane + the Redis keys + both windows REQUIRED, refused loud at startup.
+    enabled: ${CHORUX_NAMESPACE_ENABLED:false}
+    # The plane name — every registry key and the pub/sub channel are scoped by
+    # it (chorux:<plane>:nick:<nick>, :session:<sid>, :state:<lifecycle>,
+    # :events). REQUIRED when enabled: a plane without a name is a guessed
+    # namespace, never a defaulted one.
+    plane: ${CHORUX_NAMESPACE_PLANE:}
+    horizon: ${CHORUX_NAMESPACE_HORIZON:P7D}
+    active-window: ${CHORUX_NAMESPACE_ACTIVE_WINDOW:P1D}
+    # The sweep cadence (decay + compaction): an operational knob, not a law
+    # (the holder-reaper precedent).
+    sweep-ms: ${CHORUX_NAMESPACE_SWEEP_MS:60000}
+    redis:
+      # Declared keys only (the XMPP transport precedent): values are the
+      # deployment's own — env placeholders, never wire facts in a public tree.
+      host: ${CHORUX_NAMESPACE_REDIS_HOST:}
+      port: ${CHORUX_NAMESPACE_REDIS_PORT:6379}
+      db: ${CHORUX_NAMESPACE_REDIS_DB:0}
+      password: ${CHORUX_NAMESPACE_REDIS_PASSWORD:}
+      timeout-ms: ${CHORUX_NAMESPACE_REDIS_TIMEOUT_MS:2000}
+  transport:
+    xmpp:
+      # Declared keys only (docs/07): values are the deployment's own —
+      # env placeholders here, never wire facts in a public tree.
+      enabled: ${CHORUX_XMPP_ENABLED:false}
+      host: ${CHORUX_XMPP_HOST:}
+      port: ${CHORUX_XMPP_PORT:5222}
+      service-name: ${CHORUX_XMPP_SERVICE_NAME:}
+      username: ${CHORUX_XMPP_USERNAME:}
+      password: ${CHORUX_XMPP_PASSWORD:}
+      resource: ${CHORUX_XMPP_RESOURCE:}
+      muc-domain: ${CHORUX_XMPP_MUC_DOMAIN:}
+      nick: ${CHORUX_XMPP_NICK:}
+      trust-ca-pem: ${CHORUX_XMPP_TRUST_CA_PEM:}
+      # The seam's room passkeys (docs/07): group name -> secret. Deliberately
+      # unwired here — a map key is a room name, so there is no honest fixed
+      # key to declare, and an empty map is "no gated rooms" (formation stays
+      # gateless, L4/L5). A deployment names its rooms in its own config:
+      #   chorux.transport.xmpp.room-passkeys.<group>: <the room's secret>
+      # The secret is enforced BY THE RAIL at the boundary (XEP-0045 room
+      # secret), never by the room, and it travels out of band (L13).
+  collab-link:
+    # The address a peer OUTSIDE this network can dial for a room (docs/07):
+    # a deployment's own declared wire fact. Unset = GET /collab-link answers
+    # 404 naming this key — never a link to an address only this network reaches.
+    public-endpoint: ${CHORUX_COLLAB_LINK_PUBLIC_ENDPOINT:}
+  directory:
+    enabled: ${CHORUX_DIRECTORY_ENABLED:false}
+    plane: ${CHORUX_DIRECTORY_PLANE:}
+    base-url: ${CHORUX_DIRECTORY_BASE_URL:}
+    ttl-seconds: ${CHORUX_DIRECTORY_TTL_SECONDS:60}
+    redis:
+      host: ${CHORUX_DIRECTORY_REDIS_HOST:}
+      port: ${CHORUX_DIRECTORY_REDIS_PORT:6379}
+      db: ${CHORUX_DIRECTORY_REDIS_DB:10}
+      password: ${CHORUX_DIRECTORY_REDIS_PASSWORD:}
+      timeout-ms: ${CHORUX_DIRECTORY_REDIS_TIMEOUT_MS:2000}

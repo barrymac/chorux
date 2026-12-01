@@ -1,0 +1,74 @@
+@startuml mcp-transport-session
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:d5905434-5f54-4708-8df4-77bcc022fb16]]
+' [[card:c17de4f4-46b8-413c-a29b-adf25379a566]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/McpTransportContract.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/TransportAcceptContract.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/McpSurfaceWiring.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/ChatRoomTools.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/ConnectContract.kt]]
+' [[depicts:src/test/kotlin/it/coining/chorux/surface/TransportSessionTest.kt]]
+' [[references:docs/diagrams/20-harness-join-wake-reply-lifecycle.puml]]
+' [[references:docs/diagrams/21-post-deploy-component-connections.puml]]
+title chorux — one session, many calls: the streamable-HTTP transport contract (docs/16)
+skinparam componentStyle rectangle
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — chorux daemon & MCP transport seam
+  <back:#FFF4CC> outboard </back> — client side: bridge, ear, harness
+end legend
+
+actor "MCP client\n(bridge, ear, harness)" as client <<outboard>>
+
+package "chorux daemon" <<infra>> {
+  component "Spring MVC\n/mcp" as mvc
+  component "TransportAcceptContract\n(the Accept seam)" as accept
+  component "WebMvcStreamable\nServerTransportProvider" as transport
+  component "McpSurfaceWiring\n(router wrapper · DELETE hook)" as wiring
+  component "ChatRoomTools\njoin · say · sayTo · pulse" as tools
+  component "RoomRegistry\nrelease(session)" as registry
+  component "HolderLiveness\n(connection clock)" as liveness
+  component "ConnectContract\n+ McpTransportContract\n(typed rule, two mounts)" as contract
+}
+
+client --> mvc : "POST initialize\nAccept: application/json, text/event-stream"
+mvc --> accept
+accept --> transport : "accepted"
+accept ..> client : "400 — body names the rule" #red
+transport --> wiring
+wiring --> tools : "every call carries the session id"
+tools --> registry
+tools --> liveness : "touch(session)"
+transport ..> client : "Mcp-Session-Id minted once\n(echoed on every later POST)"
+
+client --> mvc : "POST tools/call × N\nsame Mcp-Session-Id"
+client --> mvc : "DELETE (disconnect)"
+wiring --> registry : "release(sid) — one Left per handle"
+wiring --> liveness : "forget(sid)"
+
+contract ..> client : "GET /.well-known/chorux-contract.json"
+contract ..> client : "initialize instructions"
+
+note right of accept
+  MISSING Accept, "*/*", or either
+  value alone is a 400. That refusal
+  happens BEFORE the room hears the
+  call — it is never a dropped session.
+end note
+
+note bottom of tools
+  Sequential AND concurrent tools/calls
+  on one session are supported: pinned by
+  TransportSessionTest.
+end note
+@enduml

@@ -1,0 +1,1288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>chorux paw 🐾</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #14100c; color: #f3e9dc; }
+  /* phone-first, wide-fluent (docs/12): one column under ~900px; above it the
+     log keeps a readable measure and width is spent on rails, never lines */
+  main { max-width: min(100% - 24px, 1296px); margin: 0 auto; padding: 12px 0 16px;
+    display: flex; flex-direction: column; height: 100dvh; }
+  #mid { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 8px 12px 0; }
+  header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding: 0 12px; }
+  h1 { font-size: 20px; margin: 4px 0 8px; }
+  h1 small { color: #b39b7d; font-weight: normal; }
+  #head { margin-left: auto; font: 12px ui-monospace, monospace; color: #7d6f5c; border: 1px solid #3a2f24;
+    border-radius: 8px; padding: 3px 8px; cursor: pointer; background: none; }
+  #head:hover { color: #c9b99d; }
+  #head.copied { color: #9fd08f; }
+
+  /* the fleet browse (docs/08): every live room on every daemon the paw is
+     configured for, stitched server-side — one overlay, the paw's own tokens,
+     nothing new invented. It overlays the desk (a view, not a rail) and Esc
+     or a tap outside closes it. */
+  #fleet { font: 12px ui-monospace, monospace; color: #7d6f5c; border: 1px solid #3a2f24;
+    border-radius: 8px; padding: 3px 8px; cursor: pointer; background: none; }
+  #fleet:hover { color: #c9b99d; }
+  #browse { position: fixed; inset: 0; background: rgba(20, 16, 12, .82);
+    display: flex; align-items: center; justify-content: center; padding: 16px; }
+  #browse[hidden] { display: none; }
+  #browse .sheet { max-width: 560px; width: 100%; max-height: min(80dvh, 640px);
+    display: flex; flex-direction: column; gap: 10px; background: #1c1712;
+    border: 1px solid #3a2f24; border-radius: 12px; padding: 14px; }
+  #browse .bar { display: flex; align-items: baseline; gap: 10px; }
+  #browse .bar h2 { font-size: 16px; margin: 0; }
+  #browse .bar .when { color: #7d6f5c; font-size: 12px; margin-left: auto; }
+  #browse .list { overflow-y: auto; min-height: 0; scrollbar-width: thin; }
+  #browse .env { color: #7d6f5c; font-size: 11px; text-transform: lowercase; margin: 8px 0 4px; }
+  #browse .env .down { color: #ff9c86; }
+  #browse .row { display: flex; align-items: baseline; gap: 8px; padding: 2px 0;
+    font: 14px/1.6 system-ui, sans-serif; }
+  #browse .row .g { color: #cbb58f; border: 1px solid #4a4a3f; border-radius: 9px;
+    padding: 0 8px; background: none; cursor: pointer; font: inherit; font-size: 13px;
+    white-space: nowrap; }
+  #browse .row .g:hover { border-color: #cbb58f; }
+  #browse .row.home .g { color: #ffd28a; border-color: #7d6f5c; }
+  #browse .row.far .g { cursor: default; color: #8a7c66; border-style: dashed; }
+  #browse .row .n { color: #7d6f5c; font-size: 12px; }
+  #browse .row .n .fresh { color: #9fd08f; font-weight: 600; }
+  #browse .row .n .dead { color: #ff9c86; font-weight: 600; }
+  #browse .note { color: #7d6f5c; font-size: 12px; }
+  #browse button.act { font: inherit; border: 0; border-radius: 10px; padding: 6px 14px;
+    background: #e8b25a; color: #241d16; font-weight: 700; cursor: pointer; }
+
+  /* the paw's own address book (docs/12): remembered rooms + who is present.
+     narrow: one ribbon above the log, rooms before occupants. wide: a left rail. */
+  #side { order: -1; display: flex; gap: 12px; align-items: center; overflow-x: auto;
+    scrollbar-width: thin; max-height: 34px; transition: opacity .25s ease; }
+  #side .grp { display: flex; gap: 6px; align-items: center; flex: 0 0 auto; }
+  #side .grp:has(:empty) { display: none; }
+  #side .lbl { color: #7d6f5c; font-size: 11px; text-transform: lowercase; }
+  #rooms, #occ { display: contents; }
+  button.room, button.occ { font: inherit; font-size: 12px; line-height: 1.6; border-radius: 9px;
+    padding: 0 8px; border: 1px solid #4a4a3f; background: none; cursor: pointer; white-space: nowrap; }
+  button.room { color: #cbb58f; }
+  button.room:hover { border-color: #cbb58f; }
+  button.room.on { background: #4a3b1c; color: #ffd28a; border-color: #7d6f5c; cursor: default; }
+  button.room.news::after { content: " ·"; color: #9fd08f; }  /* words landed — a dot, never a ring */
+  button.occ { color: #e8b25a; }
+  button.occ:hover { border-color: #e8b25a; }
+  /* agent class badges: a seat's volunteered class (docs/12) — glyph from the
+     label's NAME, never a roster; unlabeled seats carry no glyph */
+  .classbadge { color: #cbbba4; }
+
+  /* the links wall — L14's free surface: markers the room lifted, sane to a paw.
+     narrow: a one-row ribbon above the log. wide: a right rail panel. */
+  #links { display: flex; gap: 6px; scrollbar-width: thin; transition: opacity .25s ease, max-height .3s ease;
+    order: 0; flex-wrap: nowrap; overflow-x: auto; max-height: 34px; }
+  #links:empty { max-height: 0; opacity: 0; }
+  #links .pill { flex: 0 0 auto; }
+
+  #log { flex: 1; min-height: 0; overflow-y: auto; border: 1px solid #3a2f24; border-radius: 12px; padding: 10px; background: #1c1712; order: 1; }
+  .line { margin: 4px 0; overflow-wrap: anywhere; }
+  .line .who { color: #e8b25a; font-weight: 600; }
+  .line .at { color: #7d6f5c; font-size: 12px; margin-right: 6px; }
+  .line.sys { color: #8fa98f; font-style: italic; white-space: pre-line; }
+  .line.thought { color: #98876d; font-size: 14px; }
+  .line.thought summary { cursor: pointer; font-style: italic; }
+  .line.thought summary .who { font-style: normal; }
+  .line.thought .trace { white-space: pre-wrap; color: #8b7c63; font: 13px/1.45 ui-monospace, monospace;
+    margin: 4px 0 4px 20px; border-left: 2px solid #3a2f24; padding-left: 10px; }
+
+  /* volunteered formats — chips; hue derives from the family string, no reserved classes */
+  .chip { display: inline-block; font-size: 11px; line-height: 1.5; border-radius: 8px; padding: 0 7px;
+    margin-left: 6px; vertical-align: 1px; font-weight: 600; color: #1c1712; }
+
+  /* lifted markers — pills */
+  .pill { display: inline-block; font-size: 12px; line-height: 1.6; border-radius: 9px; padding: 0 8px;
+    border: 1px solid #4a4a3f; color: #a8d8b9; background: #1d221a; margin: 0 2px; vertical-align: -1px; }
+
+  /* the wake vocabulary made visible (docs/09) */
+  .ment { color: #ffd28a; font-weight: 700; }
+  .ment.you { background: #4a3b1c; border-radius: 4px; padding: 0 3px; }
+  .ment.bcast { color: #ff9c86; font-weight: 700; }
+
+  #empty { color: #8a7c66; text-align: center; padding: 24px 8px; }
+  #empty code { color: #a8d8b9; }
+  .colophon { margin-top: 12px; font-size: 12px; color: #7d6f5c; }
+  .colophon a { color: #cbb58f; }
+  /* the byline chip (c19): provenance, always present, never loud */
+  #fabric { font: 12px ui-monospace, monospace; color: #7d6f5c; text-decoration: none; padding: 3px 4px; }
+  #fabric:hover { color: #cbb58f; }
+
+  form { display: flex; gap: 8px; margin-top: 10px; padding: 0 12px; }
+  input { font: inherit; border-radius: 10px; border: 1px solid #3a2f24; background: #241d16; color: inherit; padding: 10px; }
+  #who { width: 9em; }
+  #say { flex: 1; min-width: 0; }
+  button.act { font: inherit; border: 0; border-radius: 10px; padding: 10px 18px; background: #e8b25a;
+    color: #241d16; font-weight: 700; cursor: pointer; }
+  button.act:disabled { opacity: .5; }
+  #status { font-size: 13px; color: #7d6f5c; min-height: 1.2em; padding: 0 12px; }
+  #addr { font: 12px ui-monospace, monospace; color: #7d6f5c; padding: 2px 12px 4px; }
+  #addr code { color: #a8d8b9; }
+
+  /* the to-chip: click-to-mention made visible — one occupant, until released */
+  #to { font: inherit; font-size: 12px; line-height: 1.6; border-radius: 9px; padding: 0 9px;
+    border: 1px solid #e8b25a; background: #4a3b1c; color: #ffd28a; cursor: pointer; white-space: nowrap; }
+  #to.whisper { border-color: #b78ae8; background: #2c1c4a; color: #d9b8ff; }
+
+  /* whispers (docs/10): off-wall-out lines carry their resolved delivery tier
+     beside the words — never a pretended private channel; wall-acks (the
+     witness hop) get marked where they land on the wall */
+  .line.whisper { background: #211a30; border-radius: 8px; padding: 3px 7px; }
+  .line.whisper .who { color: #d9b8ff; }
+  .tier { font-size: 11px; font-weight: 600; border-radius: 7px; padding: 0 6px; margin-left: 6px; vertical-align: 1px; }
+  .tier.ok { color: #9fd08f; border: 1px solid #4a6b3f; }
+  .tier.bad { color: #ff9c86; border: 1px solid #7a4438; }
+  .tier.journal { color: #ffd28a; border: 1px solid #7d6f5c; }
+  button.journal { font: inherit; font-size: 11px; border-radius: 7px; padding: 0 6px; margin-left: 6px;
+    border: 1px solid #ffd28a; background: none; color: #ffd28a; cursor: pointer; }
+  button.journal:disabled { opacity: .6; cursor: default; }
+  .pill.ack { border-color: #d9b8ff; color: #d9b8ff; background: #211a30; }
+  button.buddy { color: #d9b8ff; border-color: #4a3b5c; background: none; font: inherit; font-size: 12px;
+    line-height: 1.6; border-radius: 9px; padding: 0 8px; border-style: solid; border-width: 1px; cursor: pointer; text-align: left; }
+  button.buddy:hover { border-color: #d9b8ff; }
+
+  /* the grouping chip (L14): marker-generic — any lifted marker can group
+     the wall; the paw bakes no family. Wall groupings never merge with
+     off-wall sayTo probe exchanges — two idioms, coexisting. */
+  #thr { font: inherit; font-size: 12px; line-height: 1.6; border-radius: 9px; padding: 0 9px;
+    border: 1px solid #a8d8b9; background: #1d2a1c; color: #a8d8b9; cursor: pointer; white-space: nowrap; }
+  .pill.lnk { cursor: pointer; }
+  .pill.lnk:hover { border-color: #a8d8b9; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+  /* wide-fluent: ≥900px the links wall docks as a right rail — width spent
+     on panels, the log keeps its readable measure, total width stays
+     gutter-capped so 4K reads as one desk, not a stretched strip */
+  @media (min-width: 900px) {
+    #mid { flex-direction: row; gap: 16px; }
+    #side { order: 0; flex: 0 0 216px; max-height: none; flex-direction: column;
+      align-items: stretch; gap: 16px; overflow-y: auto; overflow-x: hidden;
+      border: 1px solid #3a2f24; border-radius: 12px; padding: 10px; background: #1c1712; }
+    #side .grp { display: block; }
+    #side .lbl { display: block; margin-bottom: 6px; }
+    #rooms, #occ { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
+    button.room, button.occ { text-align: left; overflow: hidden; text-overflow: ellipsis; }
+    #links { order: 2; flex: 0 0 272px; max-height: none; flex-wrap: wrap; align-content: flex-start;
+      overflow-y: auto; overflow-x: hidden; border: 1px solid #3a2f24; border-radius: 12px;
+      padding: 10px; background: #1c1712; }
+    #links:empty { flex-basis: 0; border-width: 0; padding: 0; }
+  }
+  @media (min-width: 1680px) {
+    #side { flex-basis: 240px; }
+    #links { flex-basis: 320px; }
+  }
+  @media (max-width: 520px) {
+    /* the compose row is a one-line flex; at phone widths a whisper/mention
+       chip does not fit beside the fields, so the row wraps: chips take a
+       full-width row of their own (order ahead of the fields, ellipsized if a
+       handle outgrows it), leaving name + say + WOOF a row they fit. */
+    form { flex-wrap: wrap; }
+    #who { width: 7em; }
+    #to, #thr { order: -1; flex: 1 1 100%; min-width: 0; overflow: hidden;
+      text-overflow: ellipsis; }
+    button.act { padding: 10px 12px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>🐾 chorux paw <small id="room"></small></h1>
+    <button id="head" type="button" title="ledger head — tap to copy (the journal only ever advances)">…</button>
+    <button id="fleet" type="button" title="every room on every daemon this paw is configured for">🌐 fleet</button>
+    <a id="fabric" href="https://onticfabric.com" target="_blank" rel="noopener" title="an Ontic Fabric pub — proven on neurOS">∞ fabric</a>
+  </header>
+  <div id="addr" aria-label="how this paw knows its room"></div>
+  <div id="mid">
+    <aside id="side" aria-label="remembered rooms and who is present">
+      <div class="grp"><span class="lbl">rooms</span><div id="rooms"></div></div>
+      <div class="grp"><span class="lbl">present</span><div id="occ"></div></div>
+      <div class="grp"><span class="lbl">whispers</span><div id="buddies"></div></div>
+    </aside>
+    <div id="links" aria-label="recent links lifted by the room"></div>
+    <div id="log" aria-live="polite"></div>
+  </div>
+  <form id="f">
+    <input id="who" placeholder="your name" autocomplete="off">
+    <button id="to" class="tochip" type="button" hidden title="howling at one — Esc or tap to release"></button>
+    <button id="thr" class="thrchip" type="button" hidden title="grouped by a marker — Esc or tap to return to the wall"></button>
+    <input id="say" placeholder="woof…" autocomplete="off" disabled>
+    <button id="b" class="act" type="submit">WOOF</button>
+  </form>
+  <div id="status"></div>
+  <div id="browse" hidden aria-label="every room on every daemon this paw is configured for">
+    <div class="sheet">
+      <div class="bar">
+        <h2>🐾 every room, every env</h2>
+        <button id="fleet-refresh" class="act" type="button">REFRESH</button>
+        <span class="when" id="fleet-when"></span>
+      </div>
+      <div class="list" id="fleet-list"></div>
+      <div class="note">a room that vanished between refreshes is marked mortal — the journal is mortal; a restart re-forms the room empty. a dashed name lives behind another env's door: this paw's wall stands on the home daemon.</div>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+/* Zero-dependency MCP client (streamable HTTP). The whole session dance:
+   initialize -> notifications/initialized -> tools/call(join).
+   LISTEN is the daemon's SSE tap (paw-sse): one EventSource on
+   GET /rooms/<group>/events.stream, held through the same one-paw origin,
+   resuming by Last-Event-ID. Pulse paints the first frame (who stands here
+   + the recent words) — after that the stream is the truth, so a new say
+   lands without a reload. Every frame carries its own group, so a hop to
+   another room can never paint into the wrong wall.
+
+   The paw renders what core already lifts (L14), never interprets payloads
+   semantically (L2): format chips, [[marker]] pills, the links wall,
+   thinking traces, the ledger head, mention styling — all from volunteered
+   labels and lifted markers alone. A say that carries nothing renders as
+   words. */
+const $ = (id) => document.getElementById(id);
+const q = new URLSearchParams(location.search);
+/* the room address is ?g=<name>; a bare #<name> reads as the same address
+   (a room name is one address segment, so a marker deep-link with a slash
+   still belongs to an invite's grouping, never to a room named for it).
+   The query wins when both are given — it is the documented form. */
+const hashRoom = (() => {
+  let h = location.hash.slice(1);
+  try { h = decodeURIComponent(h); } catch { /* malformed escape: take it literally */ }
+  h = h.trim();
+  return h && !h.includes("/") ? h : "";
+})();
+const GROUP = q.get("g") || hashRoom || "chorux";
+$("room").textContent = "#" + GROUP;
+
+/* the address line: the ?g= form is the one to write down — shown always,
+   loudest when the URL carried something that needed reading as a room */
+function addressLine() {
+  const box = $("addr");
+  box.replaceChildren();
+  const code = document.createElement("code");
+  code.textContent = "?g=" + GROUP;
+  box.append(document.createTextNode("at "), code, document.createTextNode(" — this paw's room address; append it to the URL to open a room directly"));
+  if (hashRoom) {
+    box.append(document.createTextNode(" (#" + hashRoom + " read as the room)"));
+  }
+  return { hashRoom, hint: hashRoom && !q.get("g") ? "read as the room from the URL hash — the written-down form is ?g=" + GROUP : "" };
+}
+const addr = addressLine();
+if (addr.hint) $("status").textContent = addr.hint;
+
+let session = null;      // MCP session behind the wall — the paw never sees it
+let rpcId = 0;
+let joined = false;
+let doorHandle = "paw";  // the seat a bare ?g= visit stands up as (server /config)
+let lastSayAt = "";      // pulse cursors: only the FIRST frame paints from pulse
+let lastTraceAt = "";
+const seen = new Set();  // at+handle+prefix dedupe (windows overlap trims)
+const MAX_LINES = 400;   // bounded render list — old lines retire
+let lastHead = "";
+
+/* rooms are remembered, never enumerated (rooms are addresses, not directory
+   entries): visits and invite links populate the paw's own address book, and
+   each room keeps its ledger cursor client-side — re-entry catches up, never
+   replays (docs/12). */
+const BOOK_KEY = "paw.book.v1";
+let book = { handle: "", rooms: {} };
+try { Object.assign(book, JSON.parse(localStorage.getItem(BOOK_KEY)) || {}); } catch {}
+if (!book.rooms || typeof book.rooms !== "object") book.rooms = {};
+function saveBook() { try { localStorage.setItem(BOOK_KEY, JSON.stringify(book)); } catch {}
+}
+
+/* One durable client token per browser: minted once, kept in the book. The
+   join below carries it as seatSession — the room's registry keys nick
+   revival on the DURABLE session id, not on the MCP connection id — so a
+   refresh or reconnect re-claims the visitor's nick as a REVIVAL (the same
+   seatSession), never a new lineage forced onto -2, -2-2, …; the ?as=
+   handle stays theirs across refreshes. randomUUID needs a secure context;
+   a plain-http paw mints the same UUIDv4 shape from getRandomValues, which
+   every context has. */
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 15) | 0x40; b[8] = (b[8] & 63) | 0x80;
+  const h = [...b].map((v) => v.toString(16).padStart(2, "0")).join("");
+  return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
+}
+if (!book.clientId) { book.clientId = uuid(); saveBook(); }
+
+// a visit (or an invite followed) is all it takes to enter the book
+book.rooms[GROUP] ||= { sayAt: "", traceAt: "" };
+{
+  const mine = book.rooms[GROUP];
+  // a marker invite lands INSIDE the grouping: viewing already-read says is
+  // the point, so the stored cursor stays home for that kind of visit. The
+  // stream carries the newest ring on its own — the stored cursor is only the
+  // pulse bootstrap's floor, so a visit never re-prints what it already read.
+  if (!q.get("m")) { lastSayAt = mine.sayAt || ""; lastTraceAt = mine.traceAt || ""; }
+  saveBook();
+}
+if (book.handle && !$("who").value) $("who").value = book.handle;
+
+/* a bare visit has no name yet: stand up as the door's seat so the wall is
+   readable (and speakable) before the visitor types anything. The first
+   keystroke in the name box just becomes the handle their next visit keeps. */
+$("who").addEventListener("input", () => { book.handle = $("who").value.trim(); saveBook(); });
+
+let linkMarker = "";       // active grouping marker, "" = the whole wall
+const history = [];        // recent says retained so grouped views can rebuild
+const dialogues = [];      // off-wall whispers, never copied into room history
+
+/* the canon (docs/13): a deployment MAY point the paw at a glossary room
+   (PAW_VOCAB_GROUP -> /config). Declarations are ordinary says of the form
+   [[gloss:<family>]] <meaning>, parsed per the published schema — the one
+   founded tautology, the dictionary's entry for "definition". Glosses
+   render ATTRIBUTED (handle + as-of); contested accents show all claimants;
+   unknown families keep the generic truth — no interlingua toll gate. */
+let vocabGroup = null;
+const glosses = new Map();   // family -> [{ gloss, author, at }]
+let lastLinks = [];
+function familyOf(marker) { const i = marker.indexOf(":"); return i > 0 ? marker.slice(0, i + 1) : ""; }
+function glossTitle(marker) {
+  let t = "a lifted marker the room carries without parsing (L14) — meaning lives with whoever wrote it; tap to group the wall by it";
+  for (const d of (glosses.get(familyOf(marker)) || []))
+    t += "\n\"" + d.gloss + "\" — as declared by @" + d.author + ", " + (d.at || "").slice(0, 10);
+  return t;
+}
+async function loadCanon() {
+  if (!vocabGroup || !session) return;
+  const p = await tool("pulse", { group: vocabGroup });
+  if (!p) return;
+  acceptDirect(vocabGroup, p.directReplies);
+  for (const s of (p.recent || [])) {
+    const m = (s.text || "").match(/\[\[gloss:([^\]]+)\]\]\s*(.+)/);
+    if (!m) continue;
+    const fam = m[1];
+    const decl = { gloss: m[2].trim(), author: s.handle, at: s.at };
+    const list = glosses.get(fam) || [];
+    const same = list.findIndex((d) => d.author === decl.author);
+    if (same >= 0) list[same] = decl; else list.push(decl);   // per-author drift supersedes
+    glosses.set(fam, list);
+  }
+  renderAll();
+  linksWall(lastLinks);
+}
+setInterval(loadCanon, 60000);
+fetch("/config").then((r) => r.json()).then((c) => {
+  vocabGroup = c && c.vocabGroup;
+  if (c && c.handle) doorHandle = c.handle;
+  loadCanon();
+}).catch(() => {});
+
+function sysDom(text) {
+  const d = document.createElement("div");
+  d.className = "line sys";
+  d.textContent = "· " + text;
+  return d;
+}
+function sys(text) {
+  // sys lines belong to the wall's story — keep them in history so a
+  // renderAll (canon refresh, grouping change) doesn't wipe them
+  history.push({ kind: "sys", text });
+  push(sysDom(text));
+}
+
+function push(d) {
+  $("log").appendChild(d);
+  const log = $("log"), kids = log.children;
+  while (kids.length > MAX_LINES) kids[0].remove();
+  log.scrollTop = log.scrollHeight;
+}
+
+// hue from a family string: deterministic, no registry, no classes hardcoded
+function hueOf(family) {
+  let h = 0;
+  for (const c of family) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return h % 360;
+}
+
+function chipEl(label) {
+  const c = document.createElement("span");
+  const i = label.indexOf("#");
+  const family = i >= 0 ? label.slice(0, i) : label;
+  const name = i >= 0 ? label.slice(i + 1) : i >= 0 ? "" : label;
+  c.className = "chip";
+  c.style.background = `hsl(${hueOf(family)} 45% 62%)`;
+  c.textContent = name;
+  return c;
+}
+
+function pillEl(marker) {
+  /* marker-generic (c18): the paw bakes NO marker family — every lifted
+     marker is a grouping axis discovered from traffic. The gloss is the
+     generic truth (L14): meaning lives with whoever wrote it. */
+  const p = document.createElement("span");
+  p.className = "pill lnk";
+  p.textContent = "[[" + marker + "]]";
+  p.title = glossTitle(marker);
+  p.addEventListener("click", () => enterLink(marker));
+  return p;
+}
+
+/* text -> fragments: [[markers]] become pills, @mentions wake-styled
+   (docs/09: @all/@broadcast reserved — never seats, never lanes). */
+function fillText(el, text, me) {
+  const re = /\[\[([^\[\]]+?)\]\]|(^|\s)@([A-Za-z0-9_\/-]+)/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) el.append(document.createTextNode(text.slice(last, m.index)));
+    if (m[1] != null) {
+      el.append(pillEl(m[1]));
+    } else {
+      el.append(document.createTextNode(m[2]));
+      const tok = m[3];
+      const s = document.createElement("span");
+      s.className = "ment" +
+        (tok === "all" || tok === "broadcast" ? " bcast" : tok === me ? " you" : "");
+      s.textContent = "@" + tok;
+      el.append(s);
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) el.append(document.createTextNode(text.slice(last)));
+}
+
+function sayLineDom(s, me) {
+  const d = document.createElement("div");
+  d.className = "line";
+  const at = document.createElement("span");
+  at.className = "at";
+  at.textContent = (s.at || "").slice(11, 19);
+  const who = document.createElement("span");
+  who.className = "who";
+  who.textContent = s.handle;
+  const what = document.createElement("span");
+  d.append(at, who, document.createTextNode(" "));
+  fillText(what, s.text || "", me);
+  d.append(what);
+  for (const f of (s.formats || [])) d.append(chipEl(f));
+  const pm = ackOf(s, me);
+  if (pm) {
+    const a = document.createElement("span");
+    a.className = "pill ack";
+    a.textContent = "↩ ack";
+    a.title = "the witness hop closing whisper " + pm + " to @" + probes()[pm].to;
+    d.append(a);
+  }
+  return d;
+}
+
+function thoughtLineDom(t) {
+  const d = document.createElement("div");
+  const det = document.createElement("details");
+  d.className = "line thought";
+  const sum = document.createElement("summary");
+  const at = document.createElement("span");
+  at.className = "at";
+  at.textContent = (t.at || "").slice(11, 19);
+  const who = document.createElement("span");
+  who.className = "who";
+  who.textContent = t.handle;
+  sum.append(at, who, document.createTextNode(" — trace"));
+  const body = document.createElement("div");
+  body.className = "trace";
+  body.textContent = t.trace || "";
+  det.append(sum, body);
+  d.append(det);
+  return d;
+}
+
+function linksWall(links) {
+  const box = $("links");
+  box.replaceChildren();
+  for (const l of (links || [])) box.append(pillEl(l));
+}
+
+/* the address-book rail: every remembered room, the paw here highlighted; a
+   hop carries the handle so the next room opens already speaking your name. */
+function roomsPanel() {
+  const box = $("rooms");
+  box.replaceChildren();
+  for (const name of Object.keys(book.rooms).sort()) {
+    const rec = book.rooms[name];
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "room" + (name === GROUP ? " on" : "") + (rec.news && name !== GROUP ? " news" : "");
+    b.textContent = "#" + name;
+    b.title = name === GROUP ? "you are here" : "hop to #" + name;
+    b.addEventListener("click", () => {
+      if (name === GROUP) return;
+      const handle = (book.handle || $("who").value).trim();
+      location.search = "?g=" + encodeURIComponent(name) + (handle ? "&as=" + encodeURIComponent(handle) : "");
+    });
+    box.append(b);
+  }
+}
+roomsPanel();
+
+/* the occupants panel: click-to-mention per docs/12 — a tap sets the to-chip,
+   and the next howl carries @handle for one, not at all (docs/09: @all is the
+   room's word). Releasing: Esc or tap the chip. */
+/* the to-chip carries two gestures: mention is the default (the wall's word);
+   whisper is the deliberate one — tap the chip to flip mention ⇄ whisper
+   (docs/10: sayTo, honest tiers). Esc releases the chip entirely. */
+let toName = "", whisperMode = false;
+function setTo(name, whisper) {
+  toName = name; whisperMode = !!whisper;
+  const t = $("to");
+  t.textContent = (whisperMode ? "🤫 @" : "@") + name + " ⇄";
+  t.className = "tochip" + (whisperMode ? " whisper" : "");
+  t.title = whisperMode
+    ? "whispering off-wall at @" + name + " — tap for mention, Esc releases"
+    : "mentioning @" + name + " — tap to whisper (sayTo, off-wall), Esc releases";
+  t.hidden = false;
+  $("say").focus();
+}
+function clearTo() { toName = ""; whisperMode = false; $("to").hidden = true; }
+$("to").addEventListener("click", () => { if (toName) setTo(toName, !whisperMode); });
+
+/* grouping rides L14's mechanical lift (zero core lines, zero baked vocab):
+   tapping ANY [[marker]] pill groups the wall to says carrying that exact
+     marker. Threads are emergent — a community using [[thr:x]] gets side-
+   threads, [[repo:x]] gets repo views; the paw knows no family. Composing
+   inside carries the marker; an empty grouping is born conventionally:
+   its first say lifts it (docs/12). */
+function hasMarker(s, m) { return (s.text || "").includes("[[" + m + "]]"); }
+function renderAll() {
+  $("log").replaceChildren();
+  const me = $("who").value.trim();
+  if (linkMarker) {
+    let banner = "viewing says lifting [[" + linkMarker + "]] — howls here carry it too; the room lifted this marker, never parsed it (L14); Esc returns to the wall";
+    const gl = glosses.get(familyOf(linkMarker)) || [];
+    for (const d of gl) banner += "\n· \"" + d.gloss + "\" — declared by @" + d.author + ", " + (d.at || "").slice(0, 10);
+    sys(banner);
+  }
+  for (const h of history) {
+    if (h.kind === "sys") { if (!linkMarker) push(sysDom(h.text)); continue; }
+    if (h.kind === "trace") { if (!linkMarker) push(thoughtLineDom(h.e)); continue; }
+    if (linkMarker && !hasMarker(h.e, linkMarker)) continue;
+    push(sayLineDom(h.e, me));
+  }
+  if (!linkMarker) for (const d of dialogues) push(dialogueDom(d));
+}
+function enterLink(marker) {
+  if (!marker) return;
+  if (linkMarker === marker) { exitLink(); return; }   // tap again to release
+  linkMarker = marker;
+  $("thr").textContent = "[[" + marker + "]] ×";
+  $("thr").hidden = false;
+  $("say").placeholder = "carry [[" + marker + "]]…";
+  renderAll();
+  $("say").focus();
+}
+function exitLink() {
+  if (!linkMarker) return;
+  linkMarker = "";
+  $("thr").hidden = true;
+  $("say").placeholder = "woof…";
+  renderAll();
+}
+$("thr").addEventListener("click", exitLink);
+$("say").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();               // one road to the room: the form's submit
+    // WOOF is the only submitter on purpose: a bare requestSubmit() asks the
+    // browser to pick, and while a chip is showing (?to= mentions, ?m=
+    // grouping) the browser's pick is that chip — the form's submit event
+    // fires with that as e.submitter and `say` can hang its delivery on it
+    $("f").requestSubmit($("b"));
+    return;
+  }
+  if (e.key !== "Escape") return;
+  if (toName) clearTo(); else exitLink();
+});
+
+/* Agent class badges (docs/12): a seat's class is DATA ON THE CLAIM — the paw
+   renders whatever the claim volunteered, and owns no roster (internet-scale
+   law: a downloaded harness knows nobody). The one render path reads the
+   source ladder in order:
+     (1) the occupant's own labels — structured `formats` from the pulse when
+         the join-formats rung lands, volunteered today by a client join;
+     (2) a `class#<name>` label on a recent say by that seat (a self-label in
+         a formats label or hello line, works against today's protocol);
+     (3) the pulse's `agentKind` — ⚙️ service-agent (a nudge-shaped duty
+         seat, clock cycles not conversation), 🧠 session-agent (conversational).
+   Anything else renders neutral: the protocol has no default class, and
+   `unclassified` is a protocol STATE (the classification protocol's pending
+   verdict), never a real class and never a default.
+   Only a `class#` label names a class. A whole-seat `formats` list never does:
+   `join.formats` is the general microformat channel, and a seat that declared
+   `link#atom` declared a link format, not a class. Labels stay opaque data on
+   the claim (L2): the paw, a client, reads them; the room never does. */
+const CLASS_GLYPH = { paw: "🐾", human: "🐾", agent: "🧠", orch: "⚙️" };
+function classOf(o) {
+  if (!o) return null;
+  const labelled = (list) => (list || []).find((f) => typeof f === "string" && f.startsWith("class#") && f.length > 6);
+  let f = labelled(o.formats);
+  if (!f) {
+    for (let i = history.length - 1; i >= 0 && !f; i--) {
+      const h = history[i];
+      if (h.kind === "say" && h.e.handle === o.handle) f = labelled(h.e.formats);
+    }
+  }
+  if (f) return { name: f.slice(6), glyph: CLASS_GLYPH[f.slice(6)] || "▫️" };
+  // the classifier's pending verdict is a protocol STATE, never a class
+  if (o.agentKind === "unclassified") return null;
+  if (o.agentKind) return { name: o.agentKind, glyph: o.agentKind === "service-agent" ? "⚙️" : "🧠" };
+  return null;
+}
+function occPanel(occ) {
+  const box = $("occ");
+  const me = $("who").value.trim();
+  box.replaceChildren();
+  for (const o of (occ || [])) {
+    if (!o || !o.handle || o.handle === me) continue;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "occ";
+    b.textContent = "@" + o.handle;
+    const cls = classOf(o);
+    if (cls) {
+      const g = document.createElement("span");
+      g.className = "classbadge";
+      g.textContent = " " + cls.glyph;
+      g.title = "class " + cls.name;
+      b.append(g);
+    }
+    b.title = (cls ? "class: " + cls.name + " · " : "unlabeled · ") + "howl at " + o.handle;
+    b.addEventListener("click", () => setTo(o.handle));
+    box.append(b);
+  }
+}
+
+/* whisper plumbing (docs/10): fallback probe-ids are minted here; delivered
+   replies carry their sealed event timestamp as the probe id. The witness hop
+   is the addressee's wall-text ack '@me + probe-id', with no private text. */
+function probes() { return (book.rooms[GROUP].probes ||= {}); }
+function probeId() { return Math.random().toString(36).slice(2, 8); }
+function ackOf(s, me) {
+  if (!me || s.handle === me || !(s.text || "").includes("@" + me)) return "";
+  return Object.keys(probes()).find((id) => s.text.includes(id)) || "";
+}
+
+function dialogueDom(d) {
+  const me = $("who").value.trim();
+  const line = document.createElement("div");
+  line.className = "line whisper " + (d.incoming ? "incoming" : "outgoing");
+  const at = document.createElement("span");
+  at.className = "at";
+  at.textContent = (d.at || "").slice(11, 19);
+  const who = document.createElement("span");
+  who.className = "who";
+  who.textContent = d.incoming ? "@" + d.from + " 🤫 → you" : "you 🤫 → @" + d.to;
+  const what = document.createElement("span");
+  line.append(at, who, document.createTextNode(" "));
+  fillText(what, d.text, me);
+  line.append(what);
+  const tier = document.createElement("span");
+  tier.className = "tier " + d.tier;
+  tier.textContent = d.tier === "ok" ? "delivered" + (d.via ? " via " + d.via : "") : "UNDELIVERABLE";
+  line.append(tier);
+  const chip = document.createElement("span");
+  chip.className = "pill ack";
+  chip.textContent = "probe " + d.probe;
+  chip.title = "the witness hop is wall-text '@" + (d.incoming ? d.from : me) + " " + d.probe + "'";
+  line.append(chip);
+  if (d.incoming) {
+    const ack = document.createElement("button");
+    ack.type = "button";
+    ack.className = "ackwall";
+    ack.textContent = d.acked ? "acked ✓" : "ack on wall";
+    ack.disabled = !!d.acked;
+    ack.addEventListener("click", async () => {
+      ack.disabled = true;
+      await tool("say", { group: GROUP, handle: me, text: "@" + d.from + " " + d.probe });
+      d.acked = true;
+      ack.textContent = "acked ✓";
+    });
+    line.append(ack);
+  } else if (d.tier !== "ok") {
+    const journal = document.createElement("button");
+    journal.type = "button";
+    journal.className = "journal";
+    journal.textContent = d.journaled ? "journaled ✓ (publication, not delivery)" : "journal it on the wall";
+    journal.disabled = !!d.journaled;
+    journal.addEventListener("click", async () => {
+      journal.disabled = true;
+      await tool("say", { group: GROUP, handle: me, text: "@" + d.to + " " + d.probe + " " + d.text });
+      d.journaled = true;
+      journal.textContent = "journaled ✓ (publication, not delivery)";
+    });
+    line.append(journal);
+  }
+  return line;
+}
+
+function renderDirect(replies) {
+  for (const s of replies) {
+    const d = { incoming: true, from: s.handle, text: s.text || "", probe: s.at, at: s.at, tier: "ok", via: "" };
+    dialogues.push(d);
+    if (dialogues.length > MAX_LINES) dialogues.shift();
+    if (!linkMarker) push(dialogueDom(d));
+  }
+}
+
+function acceptDirect(group, replies) {
+  if (!replies || !replies.length) return;
+  if (group === GROUP) { renderDirect(replies); return; }
+  const mine = book.rooms[group] ||= { sayAt: "", traceAt: "" };
+  mine.pendingDirect ||= [];
+  mine.pendingDirect.push({ to: book.handle, replies });
+  mine.pendingDirect = mine.pendingDirect.slice(-MAX_LINES);
+  mine.news = true;
+  saveBook();
+  roomsPanel();
+}
+
+function restoreDirect(handle) {
+  const mine = book.rooms[GROUP];
+  const pending = mine.pendingDirect || [];
+  mine.pendingDirect = pending.filter((p) => p.to !== handle);
+  for (const p of pending) if (p.to === handle) renderDirect(p.replies);
+  saveBook();
+}
+
+async function sendWhisper(to, text) {
+  const me = $("who").value.trim();
+  let p = probeId();
+  const record = { to, at: new Date().toISOString() };
+  probes()[p] = record;
+  saveBook();
+  const r = await rpc("tools/call", { name: "sayTo", arguments: { group: GROUP, handle: me, to, text } });
+  let tier = "bad", via = "", res = null;
+  const content = r && r.result && r.result.content && r.result.content[0] && r.result.content[0].text;
+  if (r && !r.error && r.result && !r.result.isError && content) {
+    try { res = JSON.parse(content); tier = "ok"; via = (res.deliveredVia || []).join(", "); } catch {}
+  }
+  if (tier === "ok" && res && typeof res.probe === "string" && res.probe && res.probe !== p) {
+    delete probes()[p];
+    p = res.probe;
+    probes()[p] = record;
+    saveBook();
+  }
+  const d = { incoming: false, to, text, probe: p, tier, via, at: new Date().toISOString() };
+  dialogues.push(d);
+  if (dialogues.length > MAX_LINES) dialogues.shift();
+  push(dialogueDom(d));
+  buddiesPanel();
+}
+
+/* one buddy panel, both sides: outbound whispers per buddy, closed by the
+   wall-acks the poll model witnessed. Wall thread says and off-wall probe
+   exchanges coexist, never merge. */
+function buddiesPanel() {
+  const box = $("buddies");
+  const pr = probes();
+  const me = $("who").value.trim();
+  const byBuddy = {};
+  for (const rec of Object.values(pr)) (byBuddy[rec.to] ||= { out: 0, acked: 0 }).out++;
+  for (const h of history) {
+    if (h.kind !== "say") continue;
+    const pm = ackOf(h.e, me);
+    if (pm) byBuddy[pr[pm].to].acked++;
+  }
+  box.replaceChildren();
+  for (const [b, st] of Object.entries(byBuddy).sort()) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "buddy";
+    btn.textContent = "@" + b + " — " + st.out + " whispered · " + st.acked + " acked";
+    btn.title = "continue whispering at @" + b;
+    btn.addEventListener("click", () => setTo(b, true));
+    box.append(btn);
+  }
+}
+
+/* remembered rooms read ambient at backoff and ring nothing: one slow round-
+   robin pulse across the book, marking only that words landed — a soft dot
+   beside the room, cleared on re-entry. */
+let ambIx = 0;
+async function ambient() {
+  if (!session) return;
+  const names = Object.keys(book.rooms).filter((n) => n !== GROUP);
+  if (!names.length) return;
+  const name = names[ambIx++ % names.length];
+  const p = await tool("pulse", { group: name });
+  const rec = book.rooms[name];
+  if (!p || !rec) return;
+  acceptDirect(name, p.directReplies);
+  const latest = (p.recent || []).filter((e) => e.text).map((e) => e.at).sort().pop() || "";
+  if (latest && latest > (rec.sayAt || "")) { rec.news = true; saveBook(); roomsPanel(); }
+}
+setInterval(ambient, 24000);
+
+function headChip(head) {
+  if (!head || head === lastHead) return;
+  lastHead = head;
+  $("head").textContent = head.slice(0, 8) + "…";
+}
+let headExplained = false;   // the head explains itself once per session
+$("head").addEventListener("click", async () => {
+  if (!lastHead) return;
+  if (!headExplained) {
+    headExplained = true;
+    sys("that was the ledger head — the tamper-evident fingerprint of the room's whole journal (L10): matching heads mean matching histories; it only ever advances");
+  }
+  try {
+    await navigator.clipboard.writeText(lastHead);
+    $("head").textContent = "copied ✓";
+    $("head").classList.add("copied");
+    const saved = lastHead;
+    setTimeout(() => {
+      $("head").classList.remove("copied");
+      if (lastHead === saved) $("head").textContent = saved.slice(0, 8) + "…";
+    }, 1200);
+  } catch { /* clipboard may be off — the head still shows its gloss */ }
+});
+
+/* the empty state (and its colophon) hangs on wall WORDS, not log
+   children — the join greeting must never strangle it (found in-test:
+   keying on log children meant it could never render) */
+function rebuildEmpty(head) {
+  if (history.some((h) => h.kind === "say")) $("empty")?.remove();
+}
+function showEmpty(head) {
+  if (document.getElementById("empty") || history.some((h) => h.kind === "say")) return;
+  const d = document.createElement("div");
+  d.id = "empty";
+  d.append(document.createTextNode("the room is quiet — the head is "));
+  const c = document.createElement("code");
+  c.textContent = head ? head.slice(0, 8) + "…" : "unwritten";
+  d.append(c, document.createTextNode(", nothing said yet"));
+  /* the colophon (c19): provenance is proper nouns, never vocab; it retires
+     itself the moment the wall speaks — first-timer real estate, then gone */
+  const col = document.createElement("div");
+  col.className = "colophon";
+  col.append(document.createTextNode("chorux is an Ontic Fabric pub, proven on neurOS — "));
+  const a = document.createElement("a");
+  a.href = "https://onticfabric.com"; a.target = "_blank"; a.rel = "noopener";
+  a.textContent = "onticfabric.com";
+  const b = document.createElement("a");
+  b.href = "https://onticfabric.com/#pilot"; b.target = "_blank"; b.rel = "noopener";
+  b.textContent = "neurOS CE pilot";
+  col.append(a, document.createTextNode(" — "), b);
+  d.append(col);
+  push(d);
+}
+
+/* One MCP call. Responses arrive SSE-framed; collect `data:` JSON until the
+   JSON-RPC id we're waiting for shows up. */
+async function rpc(method, params) {
+  const id = ++rpcId;
+  const res = await fetch("/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "accept": "application/json, text/event-stream",
+      ...(session ? { "mcp-session-id": session } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  });
+  // a dead session answers 404 "Session not found" (daemon restart, lease
+  // expiry) — without this the tab freezes on a stale snapshot while
+  // claiming to listen. The sentinel hands rejoin() exactly one door death.
+  if (res.status === 404 && session) { session = null; return { sessionLost: true }; }
+  const sid = res.headers.get("mcp-session-id");
+  if (sid) session = sid;
+  const raw = await res.text();
+  for (const block of raw.split("\n\n")) {
+    const data = block.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trim()).join("");
+    if (!data) continue;
+    try { const msg = JSON.parse(data); if (msg.id === id) return msg; } catch {}
+  }
+  try { const msg = JSON.parse(raw); if (msg.id === id) return msg; } catch {}
+  return null;
+}
+
+async function notify(method) {
+  await fetch("/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "accept": "application/json, text/event-stream",
+      ...(session ? { "mcp-session-id": session } : {}) },
+    body: JSON.stringify({ jsonrpc: "2.0", method }),
+  });
+}
+
+async function tool(name, args) {
+  const r = await rpc("tools/call", { name, arguments: args });
+  if (r && r.sessionLost) { rejoin(); return null; }
+  const text = r && r.result && r.result.content && r.result.content[0] && r.result.content[0].text;
+  if (text == null) return null;
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+/* ---- the listening half (paw-sse): one EventSource on the room's stream ---- */
+let es = null;
+let streamUp = false;
+let frames = 0;              // frames rendered since the last (re)connect
+let lastFrameAt = 0;         // when a frame last landed — the heartbeat's witness
+const SAY_SEEN = 240;        // bounded cursors: merge + dedupe, never replay a wall
+let traceId = 0;             // local stable key for a trace rendered from the stream
+
+/* the stream names the room it speaks for in every frame; anything else is
+   not this wall (a stale stream must never paint over a hop) */
+function mine(o) { return !!o && o.group === GROUP; }
+
+/* one say onto the wall, deduped by ledger time + handle + text prefix. The
+   pulse bootstrap and the live stream overlap by design — the stream already
+   carries the newest ring — so the join between them is the cursor, not hope. */
+function renderSay(s) {
+  if (!mine(s) || s.at <= lastSayAt) return;
+  const key = s.at + "|" + s.handle + "|" + (s.text || "").slice(0, 40);
+  if (seen.has(key)) return;
+  seen.add(key);
+  if (seen.size > SAY_SEEN * 6) { for (const k of seen) { seen.delete(k); if (seen.size <= SAY_SEEN * 3) break; } }
+  if (s.at > lastSayAt) lastSayAt = s.at;
+  // presence churn (Joined/Left carry no text) renders as nothing — the paw
+  // shows words, not protocol noise; a rejoin storm stays invisible
+  if (!s.text) return;
+  history.push({ kind: "say", e: s });
+  buddiesPanel();
+  if (!linkMarker || hasMarker(s, linkMarker)) push(sayLineDom(s, $("who").value.trim()));
+  const mine_ = book.rooms[GROUP];
+  if (mine_ && lastSayAt > (mine_.sayAt || "")) { mine_.sayAt = lastSayAt; saveBook(); }
+}
+
+function renderTrace(t) {
+  if (!mine(t) || t.at <= lastTraceAt) return;
+  lastTraceAt = t.at;
+  const key = t.at + "|" + t.handle + "|" + (t.trace || "").slice(0, 40);
+  if (seen.has(key)) return;
+  seen.add(key);
+  const id = ++traceId;
+  history.push({ kind: "trace", id, e: t });
+  if (!linkMarker) push(thoughtLineDom(t));
+  const rec = book.rooms[GROUP];
+  if (rec && t.at > (rec.traceAt || "")) { rec.traceAt = t.at; saveBook(); }
+}
+
+function renderJoin(o) {
+  if (!mine(o)) return;
+  refreshPulse();
+}
+function renderLeft(o) {
+  if (!mine(o)) return;
+  refreshPulse();
+}
+
+/* pulse paints the room's state (occupants, links, head, recent words); it is
+   a bootstrap + a re-paint on presence change, never the listening loop */
+let refreshing = 0;
+async function refreshPulse() {
+  if (!joined || refreshing) return;
+  refreshing++;
+  let p = null;
+  try { p = await tool("pulse", { group: GROUP }); } catch { p = null; }
+  refreshing--;
+  if (!p) return;
+  headChip(p.ledgerHead);
+  if (p.occupants) occPanel(p.occupants);
+  buddiesPanel();
+  lastLinks = p.recentLinks || [];
+  if (lastLinks.length) linksWall(lastLinks);
+  for (const s of (p.recent || [])) renderSay(s);
+  for (const t of (p.recentThoughts || [])) renderTrace(t);
+  acceptDirect(GROUP, p.directReplies);
+  while (history.length > MAX_LINES) history.shift();
+  rebuildEmpty(p.ledgerHead);
+  showEmpty(p.ledgerHead);
+}
+
+let dialoguePolling = false;
+async function pollDialogue() {
+  if (!joined || recovering || dialoguePolling) return;
+  dialoguePolling = true;
+  try {
+    const p = await tool("pulse", { group: GROUP });
+    if (p) acceptDirect(GROUP, p.directReplies);
+  } finally { dialoguePolling = false; }
+}
+setInterval(pollDialogue, 1800);
+
+function streamState() {
+  const who = $("who").value.trim();
+  const seat = who ? "you are @" + who : "choose a name to speak";
+  const head = lastHead ? " · head " + lastHead.slice(0, 8) + "…" : "";
+  if (es && es.readyState === 2)
+    $("status").textContent = "stream ended — reopening… (" + seat + ")" + head;
+  else if (!streamUp)
+    $("status").textContent = "connecting to #" + GROUP + "… (" + seat + ")" + head;
+  else
+    $("status").textContent =
+      "live · #" + GROUP + " · " + (frames ? frames + " frame" + (frames === 1 ? "" : "s") : "listening") +
+      " · " + seat + head;
+}
+
+function openStream() {
+  if (es) { try { es.close(); } catch {} }
+  streamUp = false; frames = 0; lastFrameAt = 0;
+  // no room name is a loud refusal from the daemon (404) — honest, and the
+  // browser's own EventSource retry is the reconnect: no home-grown loop
+  es = new EventSource("/rooms/" + encodeURIComponent(GROUP) + "/events.stream");
+  es.addEventListener("open", () => {
+    streamUp = true; frames = 0; lastFrameAt = Date.now();
+    streamState();
+    refreshPulse();   // the first frame: presence + any words said while we were away
+  });
+  for (const name of ["Said", "Thought", "Joined", "Left"]) {
+    es.addEventListener(name, (ev) => {
+      let o = null;
+      try { o = JSON.parse(ev.data); } catch { return; }
+      frames++; lastFrameAt = Date.now();
+      if (name === "Said") renderSay(o);
+      else if (name === "Thought") renderTrace(o);
+      else if (name === "Joined") renderJoin(o);
+      else renderLeft(o);
+      if (o.ledgerHead) headChip(o.ledgerHead);
+      streamState();
+    });
+  }
+  // the daemon's keepalives are `:` comments, which EventSource never
+  // surfaces; the retry-after-close edge is the reconnect witness
+  es.addEventListener("error", () => { streamUp = es.readyState === 1; streamState(); });
+}
+
+/* the heartbeat's honest witness: a stream that has gone silent for two
+   heartbeat intervals says so (the daemon pings every 15s by default) */
+setInterval(() => {
+  if (!streamUp || !lastFrameAt) return;
+  const quiet = Date.now() - lastFrameAt;
+  if (quiet > 45000) $("status").textContent =
+    "stream quiet for " + Math.round(quiet / 1000) + "s — the wire may be idling (heartbeats ride :hb comments)";
+}, 5000);
+
+async function join() {
+  await rpc("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "paw", version: "0.7.0" },
+  });
+  await notify("notifications/initialized");
+  const handle = $("who").value.trim() || doorHandle;
+  const j = await tool("join", { group: GROUP, handle, seatSession: book.clientId });
+  if (!j || !j.handle) {
+    // a refused seat is the room's own words, passed through verbatim
+    $("status").textContent = (typeof j === "string" && j) ? j : "the door didn't open — try another name";
+    joined = false;
+    return false;
+  }
+  joined = true;
+  $("who").value = handle;
+  $("say").disabled = false; $("b").disabled = false;
+  book.handle = handle;
+  saveBook();
+  roomsPanel();
+  occPanel(j.occupants);
+  const occ = (j.occupants || []).map(o => o.handle).join(", ");
+  sys("you're in as @" + handle + ". in the room: " + (occ || "just you for now"));
+  sys("lean howls: @name talks to one; @all talks to the room");
+  restoreDirect(handle);
+  streamState();
+  $("say").focus();
+  loadCanon();
+  return true;
+}
+
+let pawReady = false;   // a headless harness (node vm + a DOM stub) flips this:
+// the page's boot is a live seat (join -> stream), and its pure render path
+// must be readable without a room
+async function hello() {
+  if (pawReady) return false;
+  const ok = await join();
+  if (ok) openStream();
+  return ok;
+}
+
+/* rejoin after the daemon forgets us (restart / lease): fresh initialize ->
+   join, same handle, the stream's own Last-Event-ID carries the cursor. One
+   recovery at a time; if the handle is genuinely held by someone else we
+   stop loudly and offer the door again. */
+let recovering = false;
+async function rejoin() {
+  if (recovering || !joined) return;
+  recovering = true;
+  $("status").textContent = "the door swung shut — reopening…";
+  const handle = book.handle || $("who").value.trim() || doorHandle;
+  $("who").value = handle;
+  const ok = await join();
+  recovering = false;
+  if (!ok) { sys("the room remembers someone else by that name — tap join to try again"); return; }
+  sys("the door swung shut and reopened — you're back, and nothing repeats");
+  openStream();
+}
+
+$("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!joined) { hello(); return; }
+  let text = $("say").value.trim();
+  if (!text) return;
+  if (toName && whisperMode) {           // the deliberate gesture — sayTo, off-wall
+    $("say").value = "";
+    await sendWhisper(toName, text);
+    return;
+  }
+  if (toName && !text.startsWith("@" + toName)) text = "@" + toName + " " + text;
+  if (linkMarker && !text.includes("[[" + linkMarker + "]]")) text += " [[" + linkMarker + "]]";
+  $("say").value = "";
+  // the say comes back on the stream, never from this call's answer: the wall
+  // shows what the room HEARD, rendered by one path for everyone
+  await tool("say", { group: GROUP, handle: $("who").value.trim(), text });
+});
+
+/* One paw: a visit ARRIVES (docs/08 — one link, one paw, zero extra taps).
+   ?as=<name> enters under that name; a bare ?g=<group> stands up as the
+   door's seat and reads the wall, speaking once a name is typed. An invite
+   may also carry ?m=<marker> — it lands grouped to that marker. */
+const as = (q.get("as") || "").trim();
+const linkInvite = q.get("m");
+if (as) $("who").value = as;
+if (!pawReady) hello().then(() => { if (linkInvite && joined) enterLink(linkInvite); });
+$("who").focus();
+
+/* Deterministic seat release (L19 companion): leaving the page DELETEs the
+   MCP session — the room releases every claim that session held
+   (removeSession-on-DELETE) — so a reloaded paw reclaims the same handle
+   instead of colliding with its own ghost seat. The stream is closed here
+   too: the daemon retires the listener, never fans into a closed tab.
+   Best-effort: a crashed tab leaves the claim to the idle reaper. */
+/* ---- the fleet browse (docs/08): every room on every daemon the paw is
+   configured for ----
+   The door's GET /rooms fans out over the whole fleet server-side (a browser
+   cannot be assumed to reach cluster daemons directly) and answers one
+   merged, env-tagged view. REFRESH re-fans-out and the page diffs against
+   the previous snapshot IN MEMORY: a room that emerged since the last
+   refresh appears marked fresh; a room whose daemon answers fine but no
+   longer lists it is marked mortal — the journal is mortal, a restart
+   re-forms the room empty (docs/08). A daemon that cannot be reached is a
+   loud unreachable row: its rooms stay listed as last seen, honestly
+   unverified, never silently dropped and never declared dead. */
+let fleetPrev = null;   // { "env|group": {group, occupantCount, lastEventAt} }
+async function refreshFleet() {
+  const list = $("fleet-list");
+  $("fleet-when").textContent = "refreshing…";
+  let view = null;
+  try { view = await (await fetch("/rooms", { cache: "no-store" })).json(); } catch (e) {
+    $("fleet-when").textContent = "";
+    list.replaceChildren(sysDom("the door could not answer /rooms — " + e.message));
+    return;
+  }
+  const fresh = new Set();
+  const dead = new Set();
+  const next = {};
+  for (const d of (view.daemons || [])) {
+    if (!d.ok) continue;
+    for (const r of (d.rooms || [])) next[d.env + "|" + r.group] = r;
+  }
+  if (fleetPrev) {
+    for (const k of Object.keys(next)) if (!fleetPrev[k]) fresh.add(k);
+    const reachable = new Set((view.daemons || []).filter((d) => d.ok).map((d) => d.env));
+    for (const k of Object.keys(fleetPrev)) {
+      const env = k.split("|")[0];
+      if (reachable.has(env) && !(k in next)) dead.add(k);
+    }
+  }
+  const prev = fleetPrev;   // the snapshot BEFORE this refresh — mortality and
+                             // last-seen rows are diffed against it, never against next
+  fleetPrev = next;
+  list.replaceChildren();
+  for (const d of (view.daemons || [])) {
+    const envHead = document.createElement("div");
+    envHead.className = "env";
+    envHead.append(document.createTextNode(d.env + (d.env === view.home ? " · home" : "")));
+    if (!d.ok) {
+      const down = document.createElement("span");
+      down.className = "down";
+      down.textContent = " — unreachable (" + (d.error || "no answer") + ")";
+      envHead.append(down);
+    }
+    list.append(envHead);
+    if (!d.ok) {
+      // the daemon cannot be asked: its rooms stay listed as LAST SEEN —
+      // honestly unverified, never dropped, never declared dead
+      const seen = prev ? Object.keys(prev).filter((k) => k.startsWith(d.env + "|")).map((k) => k.split("|")[1]) : [];
+      for (const g of seen) list.append(fleetRow(d.env, g, prev[d.env + "|" + g], view, fresh, dead, true));
+      if (!seen.length) list.append(sysDom("no rooms remembered from " + d.env));
+      continue;
+    }
+    for (const r of (d.rooms || []).sort((a, b) => (b.lastEventAt || "").localeCompare(a.lastEventAt || "")))
+      list.append(fleetRow(d.env, r.group, r, view, fresh, dead, false));
+    // a room the daemon no longer lists, though it answers fine: the journal
+    // died — it stays on the wall marked mortal
+    for (const k of dead) {
+      if (k.split("|")[0] !== d.env) continue;
+      list.append(fleetRow(d.env, k.split("|")[1], prev[k], view, fresh, dead, false));
+    }
+  }
+  $("fleet-when").textContent = "as of " + (view.at || "").slice(11, 19);
+}
+function fleetRow(env, group, r, view, fresh, dead, unverified) {
+  const row = document.createElement("div");
+  const home = env === view.home;
+  row.className = "row " + (home ? "home" : "far");
+  const key = env + "|" + group;
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "g";
+  b.textContent = "#" + group;
+  if (home) {
+    b.title = "hop to #" + group + " — this paw's door stands on " + env;
+    b.addEventListener("click", () => {
+      const handle = (book.handle || $("who").value).trim();
+      location.search = "?g=" + encodeURIComponent(group) + (handle ? "&as=" + encodeURIComponent(handle) : "");
+    });
+  } else {
+    b.title = "lives behind the " + env + " env's door — open a paw served from " + env + " to enter it";
+    b.disabled = true;
+  }
+  row.append(b);
+  const n = document.createElement("span");
+  n.className = "n";
+  const parts = [];
+  if (r && typeof r.occupantCount === "number") parts.push(r.occupantCount + " present");
+  if (r && r.lastEventAt) parts.push("last word " + String(r.lastEventAt).slice(0, 19));
+  n.append(document.createTextNode(parts.join(" · ") || (unverified ? "" : "quiet")));
+  if (fresh.has(key)) {
+    const f = document.createElement("span");
+    f.className = "fresh"; f.textContent = " · new since last refresh";
+    n.append(f);
+  }
+  if (dead.has(key)) {
+    const dd = document.createElement("span");
+    dd.className = "dead"; dd.textContent = " · mortal — journal died";
+    n.append(dd);
+  }
+  if (unverified) n.append(document.createTextNode(" — last seen, daemon unreachable"));
+  row.append(n);
+  return row;
+}
+$("fleet").addEventListener("click", () => { $("browse").hidden = false; refreshFleet(); });
+$("fleet-refresh").addEventListener("click", refreshFleet);
+$("browse").addEventListener("click", (e) => { if (e.target.id === "browse") $("browse").hidden = true; });
+addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("browse").hidden) $("browse").hidden = true; });
+
+addEventListener("pagehide", () => {
+  if (es) { try { es.close(); } catch {} }
+  if (session) {
+    try {
+      fetch("/mcp", {
+        method: "DELETE",
+        headers: { ...(session ? { "mcp-session-id": session } : {}) },
+        keepalive: true,
+      }).catch(() => {});
+    } catch {}
+  }
+});
+</script>
+</body>
+</html>

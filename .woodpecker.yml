@@ -1,0 +1,1258 @@
+# .woodpecker.yml — chorux CI
+#
+# This repo is PUBLIC: no internal hostnames, IPs, or credentials in this
+# file — every internal value arrives through repo secrets (absent on PRs by
+# woodpecker policy) or CI_ built-ins. Missing values fail loud with the
+# secret named; nothing defaults silently.
+#
+# Woodpecker laws (from fleet porting history):
+# - One shell per `commands:` item: multi-command units are a single `|`
+#   block scalar.
+# - $VAR for shell expansion; never a dollar-brace sequence anywhere in
+#   this file, not even in comments — the template engine pre-expands them.
+# - Secrets are NOT auto-injected: each consuming step declares them under
+#   `environment:` with from_secret.
+# - Steps run in containers over a shared workspace volume; cross-step state
+#   travels as files under .ci/.
+#
+# Secrets consumed (repo settings):
+#   REGISTRY_HOST     — registry hostname images are pushed to; its secret
+#                       event mask must include BOTH push AND tag — the
+#                       image publication steps run on tag events
+#   REGISTRY_LAN_IP   — optional /etc/hosts pin when cluster DNS can't
+#                       resolve REGISTRY_HOST (same mask requirement)
+#   REGISTRY_USER     — the registry account the publication legs push as
+#                       (same mask requirement: the legs run on tag events)
+#   REGISTRY_PASSWORD — that account's password; never echoed, never in this
+#                       file, and read only through the executor's stdin
+#   GITEA_HOST        — forge host used for the release-tag push remote
+#   GITEA_PUSH_TOKEN  — token for pushing release tags (CI_NETRC_* fallback)
+#   POST_DEPLOY_PAW_ENVIRONMENTS — JSON {name,url} targets for the browser gate
+#   REAL_AGENT_DIALOGUE_ENVIRONMENTS — explicit real-agent dialogue targets
+#   KUBECONFIG        — exec/copy credentials for the real-agent dialogue gate
+
+when:
+  # tag pipelines exist for ONE purpose: proving the release — the full
+  # test suite first (release-verify, card d49a29ee), then the image
+  # publication (image-build-push and the paw leg beside it). A push to
+  # main can never cancel a tag pipeline —
+  # cancellation matches pipelines of the same event, and no push matches
+  # a tag. Every step that must not re-run on tag events excludes it in
+  # its own step-level filter; ci/release-config-control.sh asserts the
+  # tag pipeline is exactly the suite leg followed by the publication
+  # steps.
+  - event: [push, pull_request, deployment, manual, tag]
+
+# ── Why there is no `concurrency:` block ───────────────────────────────
+# A cancelled image push is a half-published release, so publication must
+# not be cancellable — but a concurrency limit cannot buy that property:
+#
+# - Queueing and cancellation are two unconnected engine mechanisms. A new
+#   push cancels every active pipeline of the SAME event and branch and
+#   never consults concurrency groups: keying a group shields nothing
+#   from a later push. Only running publication in an event a push cannot
+#   match can — which is what the tag-event step below does.
+# - The group field is expanded by the config engine from braced variable
+#   sequences only (the engine's documented form keys a group on the
+#   branch) — the one syntax this file's laws ban outright, because the
+#   engine pre-expands it everywhere else it must never appear. A group
+#   value without braces stays literal, which silently serializes EVERY
+#   pipeline of this repo behind one slot; and with no group at all, the
+#   per-workflow default group does exactly the same. There is no safe
+#   spelling, so there is no block.
+# - What a per-commit group would add — serializing re-runs of one commit —
+#   is already covered: same-branch re-runs are superseded by the engine's
+#   cancel-previous (a replace, not an overlap), and pipelines of the same
+#   commit with different events share no mutable release surface once
+#   publication is tag-gated.
+#
+# ci/release-config-control.sh fails CI if a concurrency block sneaks back
+# in — the ineffective-group regression class is pinned by a control.
+
+clone:
+  git:
+    image: woodpeckerci/plugin-git:2.11.0
+    settings:
+      depth: 1
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+
+steps:
+  # ── DAG, not serial woodpecker default ─────────────────────────────────
+  # depends_on turns the pipeline into a DAG: anything not listed as a
+  # dependency runs as soon as its own deps finish. The six rust builds
+  # (ear x native/musl, bridge x native/musl, gateway x native/musl) dominate
+  # wall-clock; they are independent compilations, but they no longer all
+  # start at once — each crate's musl leg waits for its own native leg, so
+  # at most three build pods run at any moment instead of six. Reason: the
+  # six-pod wave was, on its own, a full admission wave of the runner
+  # fleet's pod quota — a sibling pipeline's wave arriving beside it had
+  # its pods refused at the scheduler. Pairing by crate (not two groups of
+  # three) keeps the native legs — the ones the e2e legs seat — starting
+  # immediately and gates each musl only on the native it follows, not on
+  # the slowest build of a whole group. On a failed native the musl leg is
+  # skipped, and the failure reporters still run: a step with
+  # status: failure in its when block is not blocked by skipped deps.
+  # Gate preservation: the git tag waits for verify; the release images
+  # publish from the TAG event (see image-build-push) — a context no push
+  # can cancel — re-assert the exact tree through ci/release-gate.sh
+  # before kaniko runs, and wait for the tag pipeline's own suite leg
+  # (release-verify): a red suite fails the release before any image is
+  # pushed (card d49a29ee). Each musl build gets its own CARGO_TARGET_DIR
+  # because native and musl builds of the same crate would otherwise
+  # serialize on the target lock.
+  # Release assets attach in ONE step (release-assets): a single release
+  # lookup/create + per-asset idempotent attach — the pre-DAG two-step
+  # shape raced on concurrent release creates and needed a sequencing hack.
+  verify:
+    image: gradle:9-jdk21
+    when:
+      # every event except tag: the tag pipeline runs its own suite leg
+      # (release-verify) on the exact tree before publication — this leg
+      # owns the push/PR pipelines, that leg owns the tag pipeline
+      - event: [push, pull_request, deployment, manual]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      - |
+        mkdir -p .ci
+        set -eu
+        apt-get update -qq && apt-get install -y -qq python3 >/dev/null
+        set +e
+        python3 -m unittest ci/dialogue_oracle_test.py ci/real_agent_dialogue_runner_test.py > .ci/dialogue-tests.log 2>&1
+        DIALOGUE_RC=$?
+        set -e
+        cat .ci/dialogue-tests.log
+        [ "$DIALOGUE_RC" -eq 0 ] || exit "$DIALOGUE_RC"
+        # The battery's static half: its own files are checked structurally before
+        # the JVM suite runs, so a battery that drifted from the protocol fails
+        # here rather than in a reader's head. Its status is captured the same way
+        # the dialogue gate's is — a bare `bash ...` in a `- |` block would let a
+        # later command's status decide the step.
+        set +e
+        bash test/batteries/battery-static.sh > .ci/battery-static.log 2>&1
+        BATTERY_RC=$?
+        set -e
+        cat .ci/battery-static.log
+        [ "$BATTERY_RC" -eq 0 ] || exit "$BATTERY_RC"
+        # Cold-cache dependency resolution is a network operation against a
+        # public repository, and CI always starts cold. A transient refusal
+        # there (rate limiting, a 5xx, a dropped connection) is not a verdict
+        # on this commit, so the resolve is retried with backoff — bounded,
+        # and ONLY while the failure is still resolution: once the build gets
+        # past configuration, an exit status is a real result and is reported
+        # as-is rather than repeated three times.
+        ATTEMPT=1
+        MAX_ATTEMPTS=3
+        while : ; do
+          set +e
+          ./gradlew --no-daemon test > .ci/verify.log 2>&1
+          RC=$?
+          set -e
+          [ "$RC" -eq 0 ] && break
+          if grep -qE 'Could not (resolve|GET|HEAD|parse|download)|status code (429|5[0-9][0-9])' .ci/verify.log; then
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              WAIT=$(( ATTEMPT * 20 ))
+              echo "verify: dependency resolution failed (attempt $ATTEMPT/$MAX_ATTEMPTS) — retrying in $WAIT s"
+              tail -n 15 .ci/verify.log
+              sleep "$WAIT"
+              ATTEMPT=$(( ATTEMPT + 1 ))
+              continue
+            fi
+            echo "verify: dependency resolution still failing after $MAX_ATTEMPTS attempts — this is an infrastructure failure, not a test failure"
+          fi
+          break
+        done
+        tail -c 4000 .ci/verify.log
+        # ── The release gate is itself under test ────────────────────────
+        # release-gate.sh is what stands between a red suite and a published
+        # release, so a broken gate is a silent release bug: every control
+        # here fails the run it guards. --controls drives the gate against
+        # throwaway fixtures and asserts each rule refuses for the RIGHT
+        # reason, so a gate that stops refusing (or refuses for another
+        # reason) fails CI instead of passing quietly.
+        set +e
+        bash ci/release-gate.sh --controls > .ci/release-gate-controls.log 2>&1
+        GATE_RC=$?
+        set -e
+        cat .ci/release-gate-controls.log
+        [ "$GATE_RC" -eq 0 ] || { echo "::error::release-gate controls failed — the gate cannot be trusted to refuse a bad release"; exit "$GATE_RC"; }
+        # ── The workflow's own protections are under test too ──────────
+        # The DAG shape, the tag-only publication and the absence of an
+        # ineffective concurrency group are release-integrity claims this
+        # file makes about itself; this control re-derives them from the
+        # text and mutates each one to prove the rules actually fire.
+        set +e
+        bash ci/release-config-control.sh > .ci/release-config-control.log 2>&1
+        CONFIG_RC=$?
+        set -e
+        cat .ci/release-config-control.log
+        [ "$CONFIG_RC" -eq 0 ] || { echo "::error::release-config controls failed — the workflow's release protections are not what this file claims"; exit "$CONFIG_RC"; }
+        exit $RC
+
+  # ── the daemon jar, built ONCE, consumed by every e2e leg ────────────
+  # CI steps share one workspace volume, and the project-local gradle
+  # file-hash cache locks hard: two concurrent gradle invocations (a leg's
+  # bootJar next to another leg's bootRun) die with "Timeout waiting to lock
+  # file hash cache" — across containers, on the shared .gradle/. So the
+  # daemon jar is built exactly once, HERE, after verify, and every leg that
+  # needs a daemon consumes .ci/chorux.jar without forking gradle. The only
+  # gradle users are verify, this step, and duplex-e2e's bootRun — sequenced
+  # so no two ever overlap.
+  daemon-jar:
+    image: gradle:9-jdk21
+    depends_on: [verify]
+    when:
+      - event: push
+        branch: main
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+      - event: pull_request
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      - |
+        set -euo pipefail
+        [ -x gradlew ] || { echo "::error::daemon-jar: no gradlew in the workspace"; exit 1; }
+        bash ci/stage-daemon-jar.sh
+
+  # ── T1: the closed duplex, proven end to end ──────────────────────────
+  # Boots the room daemon, seats the built ear, and speaks to the daemon as
+  # a second handle over MCP — then asserts the wake the gate must deliver
+  # and the four it must refuse (another handle, the seat's own line, a
+  # mention inside a quoted line, and one all-call exactly once). Runs on
+  # pull_request as well as push: the DAG's heavy legs are push-only, and
+  # this is the leg that proves the hearing half on a PR.
+  duplex-e2e:
+    image: gradle:9-jdk21
+    # The file-hash lock law's missing leg: this leg and seat-identity-e2e both
+    # fork a gradle bootRun and run CONCURRENTLY (both gate on daemon-jar, neither
+    # on each other) — two gradle builds on one workspace collide on the shared
+    # project .gradle/fileHashes lock (receipt: pipelines 638/639, 'Timeout
+    # waiting to lock file hash cache ... in use by another process', Owner PID
+    # vs Our PID). Each leg gets its own project cache dir so the legs never
+    # share a lock; unset, the scripts keep the shared default.
+    environment:
+      E2E_PROJECT_CACHE_DIR: .gradle-duplex-e2e
+    # Seats the artifact ear-build already produced instead of compiling its
+    # own copy. Two full cold release builds of the same crate competed for
+    # one runner's cores and BOTH were killed mid-compilation; the leg whose
+    # job is the duplex proof does not need a rust toolchain of its own, and
+    # the binary it seats this way is the same shape the release legs ship.
+    # daemon-jar is an ORDERING gate, not an input (this leg still boots the
+    # daemon via bootRun): it keeps this leg's gradle invocation from ever
+    # overlapping the jar build — the file-hash lock law two comments up.
+    depends_on: [ear-build, daemon-jar]
+    when:
+      - event: push
+        branch: main
+        path:
+          # content-only pushes skip the ear build, so this dependent leg
+          # must skip with it — otherwise Woodpecker errors on the filtered
+          # dependency instead of running the proof against a missing binary
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+      - event: pull_request
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "4"
+            memory: "4Gi"
+    commands:
+      - |
+        set -euo pipefail
+        apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+        [ -x .ci/ear ] || { echo "::error::.ci/ear missing — ear-build left no artifact in the shared workspace"; exit 1; }
+        echo "duplex-e2e: seating ear-build's artifact ($(wc -c < .ci/ear) bytes) | java $(java -version 2>&1 | head -1)"
+        DUPLEX_EAR=.ci/ear bash ci/duplex-e2e.sh
+
+  # ── T1b: the seat-identity probes, asserted (card 5e8a1c42) ──────────
+  # The duplex leg proves the wake gate's laws; this leg proves the seat
+  # identity laws — say-as-held, exact-token, zero-replay, rail-alone —
+  # the four receipts that make "chat works reliably between agents" a
+  # machine verdict (the same harness shape: daemon + ear + MCP sessions,
+  # every assertion a wait on an emitted event).
+  seat-identity-e2e:
+    image: gradle:9-jdk21
+    # Same file-hash lock law as duplex-e2e's env: a per-leg project cache dir,
+    # so the two concurrent gradle bootRuns never contend one fileHashes lock.
+    environment:
+      E2E_PROJECT_CACHE_DIR: .gradle-seat-identity-e2e
+    depends_on: [ear-build, daemon-jar]
+    when:
+      - event: push
+        branch: main
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+      - event: pull_request
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "4"
+            memory: "4Gi"
+    commands:
+      - |
+        set -euo pipefail
+        apt-get update -qq && apt-get install -y -qq curl ca-certificates jq >/dev/null
+        [ -x .ci/ear ] || { echo "::error::.ci/ear missing — ear-build left no artifact in the shared workspace"; exit 1; }
+        echo "seat-identity-e2e: seating ear-build's artifact ($(wc -c < .ci/ear) bytes)"
+        DUPLEX_EAR=.ci/ear bash ci/seat-identity-e2e.sh
+
+  # ── T2: the one-MCP gateway, proven end to end ────────────────────────
+  # Boots TWO daemon universes (a universe is one daemon process, docs/17)
+  # behind one gateway, and proves the card's acceptance: one MCP session
+  # joins and speaks in both universes, one ear (one seats.json, every base
+  # the same gateway) taps and gates both, and an unknown universe refuses
+  # loud by name on every door. Like duplex-e2e it runs on pull_request as
+  # well — this is the leg that proves the routing on a PR.
+  gateway-e2e:
+    image: gradle:9-jdk21
+    # seats the artifacts ear-build and gateway-build already produced, and
+    # the daemon jar daemon-jar already staged — the proof forks no gradle
+    # of its own (the file-hash lock law; the duplex-e2e seating precedent)
+    depends_on: [ear-build, gateway-build, daemon-jar]
+    when:
+      - event: push
+        branch: main
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+      - event: pull_request
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "4"
+            memory: "4Gi"
+    commands:
+      - |
+        set -euo pipefail
+        apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+        [ -x .ci/gateway ] || { echo "::error::.ci/gateway missing — gateway-build left no artifact in the shared workspace"; exit 1; }
+        [ -x .ci/ear ] || { echo "::error::.ci/ear missing — ear-build left no artifact in the shared workspace"; exit 1; }
+        echo "gateway-e2e: seating gateway-build's artifact ($(wc -c < .ci/gateway) bytes) + ear-build's ($(wc -c < .ci/ear) bytes) | java $(java -version 2>&1 | head -1)"
+        GATEWAY_E2E_GATEWAY=.ci/gateway GATEWAY_E2E_EAR=.ci/ear GATEWAY_E2E_DAEMON_JAR=.ci/chorux.jar bash ci/gateway-e2e.sh
+
+  # ── the tag pipeline's suite leg (card d49a29ee) ──────────────────────
+  # The tag pipeline used to be publication-only: the tag's provenance
+  # (minted only after the push pipeline's verify passed on that exact
+  # tree) plus the release gate's exact-tree assertion were the whole
+  # argument. That argument has a hole: a tag pipeline can be re-run by
+  # hand from the forge, and the gate asserts the TREE, never the tests.
+  # So the tag pipeline now runs the FULL test suite itself, first, and
+  # every publication step depends on this leg — a red suite fails the
+  # release before any image is pushed. The release gate below also
+  # re-asserts the exact tree before the suite runs, so the suite's
+  # verdict is provably about the commit being released (and a drifted
+  # checkout refuses fast, before ten minutes of suite on the wrong
+  # tree).
+  release-verify:
+    image: gradle:9-jdk21
+    depends_on: []
+    when:
+      - event: tag
+        ref: refs/tags/v*
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      - |
+        # POSIX sh only: the engine runs this block through the image's
+        # /bin/sh (dash) — the same law as the publication legs below.
+        set -eu
+        # Exact-tree gate first, the same call the publication legs make:
+        # the suite's verdict must be ABOUT the commit this pipeline is
+        # for, so a drifted checkout refuses here, before the suite runs
+        # on the wrong tree.
+        bash ci/release-gate.sh "$CI_WORKSPACE"
+        mkdir -p .ci
+        echo "=== RELEASE SUITE: the full test suite runs before any image is pushed ==="
+        # Cold-cache dependency resolution retry, same law as the verify
+        # leg: a transient resolution refusal is infrastructure, not a
+        # verdict on this commit — bounded, and only while the failure is
+        # still resolution.
+        ATTEMPT=1
+        MAX_ATTEMPTS=3
+        while : ; do
+          set +e
+          ./gradlew --no-daemon test > .ci/release-verify.log 2>&1
+          RC=$?
+          set -e
+          [ "$RC" -eq 0 ] && break
+          if grep -qE 'Could not (resolve|GET|HEAD|parse|download)|status code (429|5[0-9][0-9])' .ci/release-verify.log; then
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              WAIT=$(( ATTEMPT * 20 ))
+              echo "release-verify: dependency resolution failed (attempt $ATTEMPT/$MAX_ATTEMPTS) — retrying in $WAIT s"
+              tail -n 15 .ci/release-verify.log
+              sleep "$WAIT"
+              ATTEMPT=$(( ATTEMPT + 1 ))
+              continue
+            fi
+            echo "release-verify: dependency resolution still failing after $MAX_ATTEMPTS attempts — this is an infrastructure failure, not a test failure"
+          fi
+          break
+        done
+        tail -c 4000 .ci/release-verify.log
+        echo "=== RELEASE SUITE exit code: $RC ==="
+        [ "$RC" -eq 0 ] || { echo "::error::release-verify: the test suite is red — refusing the release (no image is pushed)"; exit "$RC"; }
+        echo "release-verify: suite green — the publication steps may proceed"
+
+  image-build-push:
+    # RELEASE INTEGRITY (interpreter): kaniko's own image is a busybox tree
+    # with no bash, and movers cannot be borrowed into it — so the gate runs
+    # in a bash-bearing image and kaniko is STAGED into it (below), pinned to
+    # the same executor release. The gate call and every kaniko invocation
+    # are byte-for-byte the ones that ran before: only the tree they run in
+    # changed, and only its interpreter.
+    image: gradle:9-jdk21
+    # RELEASE INTEGRITY: publication lives in the TAG pipeline, never the
+    # main-push pipeline. The engine cancels an active pipeline whenever a
+    # new one of the same event and branch starts, and no queueing setting
+    # can prevent that — so on push events a later merge would always be
+    # able to kill an in-flight kaniko push: a half-published release, or
+    # version-tagged images silently re-built later from an untagged
+    # commit. A tag pipeline is a different event: no push matches it, and
+    # with tag absent from the cancel-previous event list (engine default:
+    # push, pull_request) nothing else cancels it either. The tag itself is
+    # the publication ticket — tag-release mints it only after the suite
+    # passed on that exact tree — and the release gate re-asserts the
+    # checkout IS that commit before kaniko runs. Fail-loud rollout note:
+    # the REGISTRY_HOST/REGISTRY_LAN_IP secret event masks must include
+    # tag, or this step refuses with the secret named.
+    # depends_on: [release-verify] (card d49a29ee): the tag pipeline runs
+    # the full test suite on this exact tree FIRST, and every publication
+    # step waits for it — a red suite fails the release before any image
+    # is pushed. The tag's own provenance plus the release gate stay
+    # load-bearing beside it; the suite leg is a third lock, not a
+    # replacement for either.
+    #
+    # ONE KANIKO BUILD PER STEP, and the reason is not style. Kaniko unpacks
+    # the Dockerfile's base image over THIS step's own root filesystem, and
+    # `--cleanup` then deletes what it unpacked — so the moment the first push
+    # finishes, the container that ran it has no `printenv`, no `curl` and no
+    # staged `kaniko` left. A second build appended to the same block dies
+    # `/bin/sh: kaniko: not found` AFTER the first image published: the step
+    # goes red, that red is read as a failed release, and the second image is
+    # never pushed at all. Each published image gets its own step (a step is
+    # a container), so every trailing report line runs in the pristine shell
+    # of the step that did the push.
+    depends_on: [release-verify]
+    when:
+      - event: tag
+        ref: refs/tags/v*
+    environment:
+      REGISTRY_HOST:
+        from_secret: REGISTRY_HOST
+      REGISTRY_LAN_IP:
+        from_secret: REGISTRY_LAN_IP
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "4"
+            memory: "4Gi"
+    commands:
+      - |
+        # POSIX sh only: the engine runs this block through the image /bin/sh
+        # (dash), so the body lives in ci/kaniko-run.sh, invoked with bash and
+        # handed this leg's log path. Two things the block itself must keep:
+        # the exit status is the script's (no trailing command may mask it),
+        # and the staged executor sits in the workspace, not /usr/local/bin —
+        # kaniko unpacks the base image over the rootfs and `--cleanup` deletes
+        # it (see the note above), so nothing needed after the build may live
+        # there.
+        #
+        # THE LOG (card f4e9a02c): the script's whole output goes through
+        # `tee .ci/kaniko.log`, so this leg is never log-less. `.ci/*.log` is
+        # exactly what ci-failure-report globs, so `.ci/kaniko.log` attaches
+        # as `kaniko-failure.log` like every other leg's red, and the staging
+        # script, the gate and the executor all run inside the tee — their
+        # refusals land on the attached file too.
+        set -eu
+        bash ci/kaniko-run.sh chorux .ci/kaniko.log
+
+  # ── the paw image: its own step, its own container ────────────────────
+  # Same gate, same staged executor release, same registry secrets and the
+  # same `.ci/kaniko.log` tee as image-build-push, with one wrinkle worth
+  # naming: both legs run in the same pipeline and share `.ci/`, so they would
+  # write the same log file. This leg writes `.ci/kaniko-paw.log` and leaves
+  # `kaniko.log` to its sibling, so a red paw build attaches the paw body,
+  # never a racing copy of the chorux body.
+  # The only other difference is the image it publishes, because a second
+  # kaniko build cannot share the first one's container (see the
+  # root-filesystem note above). No dependency on image-build-push itself:
+  # the two publications are independent, and one failing must not hide the
+  # other's result.
+  image-build-push-paw:
+    image: gradle:9-jdk21
+    depends_on: [release-verify]
+    when:
+      - event: tag
+        ref: refs/tags/v*
+    environment:
+      REGISTRY_HOST:
+        from_secret: REGISTRY_HOST
+      REGISTRY_LAN_IP:
+        from_secret: REGISTRY_LAN_IP
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "4"
+            memory: "4Gi"
+    commands:
+      - |
+        # POSIX sh only, same as the chorux leg above: the body is
+        # ci/kaniko-run.sh, which tees itself to .ci/kaniko-paw.log.
+        set -eu
+        bash ci/kaniko-run.sh paw .ci/kaniko-paw.log
+
+  image-build-push-gateway:
+    image: gradle:9-jdk21
+    depends_on: [release-verify]
+    when:
+      - event: tag
+        ref: refs/tags/v*
+    environment:
+      REGISTRY_HOST:
+        from_secret: REGISTRY_HOST
+      REGISTRY_LAN_IP:
+        from_secret: REGISTRY_LAN_IP
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "4"
+            memory: "6Gi"
+    commands:
+      - |
+        set -eu
+        bash ci/kaniko-run.sh gateway .ci/kaniko-gateway.log
+
+  tag-release:
+    # RELEASE INTEGRITY (interpreter): this step runs `bash ci/release-gate.sh`,
+    # so its image must ship bash. `alpine/git` does not — it is Alpine plus
+    # git, and a step body in it dies `/bin/sh: bash: not found` before the
+    # gate is ever evaluated, on every main push. `gradle:9-jdk21` is the
+    # image the verify leg runs that same gate in (`bash ci/release-gate.sh
+    # --controls`), so the gate and its control run on one interpreter, and
+    # both trees (bash + git) are already proven in this pipeline. Pinned by
+    # tag like every other image here; the public `eclipse-temurin` digest
+    # the tag resolves to is the repo's established bash-bearing base.
+    image: gradle:9-jdk21
+    depends_on: [verify]
+    when:
+      - event: push
+        branch: main
+        path:
+          # content-only pushes (docs, cards, markdown) skip the heavy
+          # legs; code, version bumps and CI changes still run everything
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    environment:
+      GITEA_HOST:
+        from_secret: GITEA_HOST
+      GITEA_PUSH_TOKEN:
+        from_secret: GITEA_PUSH_TOKEN
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+    commands:
+      - |
+        # Honest idempotency: tag releases re-run safely; push only when the
+        # tag is new. This step runs on pushes to main only — the tag
+        # pipelines this push spawns never re-run it (their event is tag,
+        # excluded by the step filter below), so the push cannot loop.
+        set -euo pipefail
+        # ── Release integrity gate ─────────────────────────────────────
+        # The tag is the moment a release becomes real: the release object
+        # and its binaries hang off it. So the commit being tagged must be
+        # the commit this pipeline was started for, with nothing uncommitted
+        # on top — otherwise a stale or drifted checkout publishes a tree no
+        # test ever passed on. Same script the verify leg exercises with
+        # --controls, so the rules that can refuse a release are themselves
+        # exercised on every run.
+        bash ci/release-gate.sh "$CI_WORKSPACE"
+        VERSION=$(grep -E '^version = "' build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+        [ -n "$VERSION" ] || { echo "::error::could not parse version from build.gradle.kts"; exit 1; }
+        VERSION=$(echo "$VERSION" | sed 's/-SNAPSHOT$//')
+        [ -n "$VERSION" ] || { echo "::error::empty version after snapshot strip"; exit 1; }
+        [ -n "$(printenv GITEA_HOST)" ] || { echo "::error::GITEA_HOST secret missing"; exit 1; }
+        if [ -n "$(printenv GITEA_PUSH_TOKEN)" ]; then
+          REMOTE="http://oauth2:$(printenv GITEA_PUSH_TOKEN)@$(printenv GITEA_HOST)/$CI_REPO.git"
+        elif [ -n "$(printenv CI_NETRC_USERNAME)" ] && [ -n "$(printenv CI_NETRC_PASSWORD)" ]; then
+          REMOTE="http://$(printenv CI_NETRC_USERNAME):$(printenv CI_NETRC_PASSWORD)@$(printenv GITEA_HOST)/$CI_REPO.git"
+        else
+          echo "::error::no push credential (set repo secret GITEA_PUSH_TOKEN)"; exit 1
+        fi
+        if git ls-remote --exit-code --tags "$REMOTE" "refs/tags/v$VERSION" >/dev/null 2>&1; then
+          echo "tag v$VERSION already on origin — nothing to do"
+          exit 0
+        fi
+        export GIT_TERMINAL_PROMPT=0
+        git config user.name  "ci-release-bot"
+        git config user.email "ci@chorux"
+        git tag -a "v$VERSION" HEAD -m "release: v$VERSION"
+        git push "$REMOTE" "v$VERSION"
+        echo "pushed tag v$VERSION"
+
+  ear-build:
+    # Pinned base, not `rust:1`: the tag floats to the newest Debian the
+    # image tracks, and the base's glibc sets the released binary's floor.
+    # bullseye is the oldest base the rust images still publish — glibc 2.31,
+    # matching the GLIBC_BASELINE the build script enforces.
+    image: rust:1-bullseye
+    when:
+      - event: push
+        branch: main
+        path:
+          # content-only pushes (docs, cards, markdown) skip the heavy
+          # legs; code, version bumps and CI changes still run everything
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+      # pull requests run the ear's tests too — a PR whose Rust never ran is
+      # not a tested PR (the release legs below stay push-only)
+      - event: pull_request
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      # body lives in ci/rust-build.sh — one shared build script, four thin
+      # steps (why not a real matrix: WP matrix forks WORKFLOWS, and
+      # release-assets / failure reporters depend on these steps BY NAME)
+      - bash ci/rust-build.sh ear native
+
+  ear-build-musl:
+    # pinned like ear-build (same base for all four legs; the musl artifact
+    # is static, so its floor comes from musl, not from this image's glibc)
+    image: rust:1-bullseye
+    # quota serialization (see the DAG header): chained to its own crate's
+    # native build, never to an arbitrary group — the build wave is three
+    # pods wide instead of six, and this leg starts as early as its own
+    # native allows
+    depends_on: [ear-build]
+    when:
+      - event: push
+        branch: main
+        path:
+          # content-only pushes (docs, cards, markdown) skip the heavy
+          # legs; code, version bumps and CI changes still run everything
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      # body lives in ci/rust-build.sh — one shared build script, four thin
+      # steps (why not a real matrix: WP matrix forks WORKFLOWS, and
+      # release-assets / failure reporters depend on these steps BY NAME)
+      - bash ci/rust-build.sh ear musl
+
+  bridge-build:
+    image: rust:1-bullseye
+    when:
+      - event: push
+        branch: main
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      # body lives in ci/rust-build.sh — one shared build script, four thin
+      # steps (why not a real matrix: WP matrix forks WORKFLOWS, and
+      # release-assets / failure reporters depend on these steps BY NAME)
+      - bash ci/rust-build.sh bridge native
+
+  bridge-build-musl:
+    image: rust:1-bullseye
+    # quota serialization (see the DAG header): chained to its own crate's
+    # native build — the build wave is three pods wide instead of six
+    depends_on: [bridge-build]
+    when:
+      - event: push
+        branch: main
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      # body lives in ci/rust-build.sh — one shared build script, the thin
+      # steps (why not a real matrix: WP matrix forks WORKFLOWS, and
+      # release-assets / failure reporters depend on these steps BY NAME)
+      - bash ci/rust-build.sh bridge musl
+
+  gateway-build:
+    image: rust:1-bullseye
+    # pinned like ear-build/bridge-build (same base for all rust legs; the
+    # base's glibc sets the released binary's floor)
+    when:
+      - event: push
+        branch: main
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+      # pull requests run the gateway's tests too — a PR whose Rust never
+      # ran is not a tested PR (the release legs below stay push-only)
+      - event: pull_request
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      - bash ci/rust-build.sh gateway native
+
+  gateway-build-musl:
+    image: rust:1-bullseye
+    # quota serialization (see the DAG header): chained to its own crate's
+    # native build — the build wave is three pods wide instead of six
+    depends_on: [gateway-build]
+    when:
+      - event: push
+        branch: main
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "6"
+            memory: "6Gi"
+    commands:
+      - bash ci/rust-build.sh gateway musl
+
+  release-assets:
+    image: alpine:3.20
+    # RELEASE INTEGRITY: a release is only real once its assets are attached,
+    # so this step must sit behind BOTH gates — verify (the tests actually
+    # passed) and tag-release (the tag exists for THIS commit). Depending on
+    # the four builds alone let a red suite still publish binaries: the
+    # builds do not encode any test outcome, so nothing stopped the attach.
+    depends_on: [verify, tag-release, ear-build, ear-build-musl, bridge-build, bridge-build-musl, gateway-build, gateway-build-musl]
+    when:
+      - event: push
+        branch: main
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    environment:
+      GITEA_HOST:
+        from_secret: GITEA_HOST
+      GITEA_PUSH_TOKEN:
+        from_secret: GITEA_PUSH_TOKEN
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+    commands:
+      - |
+        # ONE step for every release binary: a single release-object
+        # lookup/create, then a per-asset idempotent attach loop over the
+        # known set. Replaces the ear/bridge twin steps: two concurrent
+        # release creates raced on the gitea API (dup releases, split asset
+        # ids) and the pair needed a sequencing hack. Idempotent like
+        # tag-release: existing assets are skipped; logs are the mutable
+        # kind (ci-failure-report replaces), binaries the immutable kind.
+        # Adding a daemon later = one name in ASSETS + one cp in its build.
+        set -euo pipefail
+        apk add --no-cache curl jq >/dev/null
+        VERSION=$(grep -E '^version = "' build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+        [ -n "$VERSION" ] || { echo "::error::could not parse version from build.gradle.kts"; exit 1; }
+        VERSION=$(echo "$VERSION" | sed 's/-SNAPSHOT$//')
+        [ -n "$VERSION" ] || { echo "::error::empty version after snapshot strip"; exit 1; }
+        [ -n "$(printenv GITEA_HOST)" ] || { echo "::error::GITEA_HOST secret missing"; exit 1; }
+        [ -n "$(printenv GITEA_PUSH_TOKEN)" ] || { echo "::error::GITEA_PUSH_TOKEN secret missing"; exit 1; }
+        RELEASE=$(curl -sf --max-time 30 -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" \
+             "http://$(printenv GITEA_HOST)/api/v1/repos/$CI_REPO/releases/tags/v$VERSION") \
+          || { echo "tag v$VERSION has no release object — creating it (gitea never auto-creates from tags)"; \
+               curl -sf --max-time 30 -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" \
+                 -H 'Content-Type: application/json' \
+                 -d "{\"tag_name\":\"v$VERSION\",\"name\":\"v$VERSION\",\"draft\":false,\"prerelease\":false}" \
+                 "http://$(printenv GITEA_HOST)/api/v1/repos/$CI_REPO/releases" >/dev/null \
+               || { echo "::error::release creation failed (tag missing or token scope)"; exit 1; }
+               RELEASE=$(curl -sf --max-time 30 -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" \
+                    "http://$(printenv GITEA_HOST)/api/v1/repos/$CI_REPO/releases/tags/v$VERSION") \
+                 || { echo "::error::self-check: just-created release v$VERSION not readable"; exit 1; }; }
+        ID=$(echo "$RELEASE" | jq -r '.id')
+        [ -n "$ID" ] && [ "$ID" != "null" ] || { echo "::error::no release id for v$VERSION"; exit 1; }
+        # room: the daemon fat jar daemon-jar staged at .ci/chorux.jar - the
+        # self-update floor on LAN hosts pulls it (the local room daemon rides
+        # the floor, closing cycle 1 scope note; one name in ASSETS + the
+        # staging the step already does, per this block own header comment)
+        for ASSET in ear ear-musl bridge bridge-musl gateway gateway-musl room; do
+          if [ "$ASSET" = "room" ]; then
+            cp .ci/chorux.jar .ci/room || { echo "::error::no staged daemon jar for the room asset"; exit 1; }
+          fi
+          [ -f .ci/$ASSET ] || { echo "::error::$ASSET binary missing from workspace (its build step did not run)"; exit 1; }
+          if echo "$RELEASE" | jq -e --arg a "$ASSET" '.assets[]? | select(.name == $a)' >/dev/null; then
+            echo "asset $ASSET already on v$VERSION (release id $ID) — nothing to do"
+          else
+            curl -sf --max-time 120 -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" \
+                 -F "attachment=@.ci/$ASSET" \
+                 "http://$(printenv GITEA_HOST)/api/v1/repos/$CI_REPO/releases/$ID/assets?name=$ASSET" >/dev/null
+            echo "attached $ASSET to release v$VERSION (release id $ID)"
+          fi
+        done
+
+  security-scan:
+    image: alpine:3.20
+    when:
+      - event: [push, pull_request]
+    # The verdict is ci/security-scan.sh's own exit status, re-raised under
+    # `set -e` with output captured to a file (never piped): a `... | tee`
+    # form takes the pipeline tail's 0 in a shell without pipefail and masks
+    # every failure. The script also judges itself: --controls runs a leak
+    # fixture (must fail) and a public-URL fixture (must pass) before the
+    # tree scan, so a scan that cannot fail reds the pipeline.
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+    commands:
+      - |
+        set -eu
+        mkdir -p .ci
+        SCAN_RC=0
+        ci/security-scan.sh --controls . > .ci/security-scan.log 2>&1 || SCAN_RC=$?
+        cat .ci/security-scan.log
+        exit "$SCAN_RC"
+
+  ci-failure-report:
+    image: alpine:3.20
+    # last step of the DAG: collects whatever log files exist on failure.
+    # image-build-push is NOT a dependency: it runs on tag events only and
+    # is never part of a push pipeline — a required dep on a step excluded
+    # from the pipeline errors the build instead of reporting.
+    depends_on: [verify, security-scan, daemon-jar, ear-build, ear-build-musl, bridge-build, bridge-build-musl, gateway-build, gateway-build-musl]
+    when:
+      - event: push
+        branch: main
+        status: failure
+        path:
+          # mirrored exclusion with the heavy legs: a docs-only push skips the
+          # builds this step reports on; verify/scan failures on that path
+          # show in the CI UI but get no release-asset log mirror
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    environment:
+      GITEA_HOST:
+        from_secret: GITEA_HOST
+      GITEA_PUSH_TOKEN:
+        from_secret: GITEA_PUSH_TOKEN
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+    commands:
+      - |
+        # Failure visibility on the forge: attach the failing ear-build log
+        # to the release as an asset, so the compile error is readable without
+        # CI UI access. Uses only the secrets the pipeline already has.
+        set -euo pipefail
+        apk add --no-cache curl jq >/dev/null
+        VERSION=$(grep -E '^version = "' build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+        VERSION=$(echo "$VERSION" | sed 's/-SNAPSHOT$//')
+        [ -n "$VERSION" ] || { echo "::error::could not parse version from build.gradle.kts"; exit 0; }
+        [ -n "$(printenv GITEA_HOST)" ] || { echo "::error::GITEA_HOST secret missing"; exit 0; }
+        [ -n "$(printenv GITEA_PUSH_TOKEN)" ] || { echo "::error::GITEA_PUSH_TOKEN secret missing"; exit 0; }
+        LOOKUP() { curl -sf --max-time 30 -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" "http://$(printenv GITEA_HOST)/api/v1/repos/$CI_REPO/releases/tags/v$VERSION"; }
+        RELEASE=$(LOOKUP) || {
+          # A failure path must never mint a release: creating one here
+          # would also create the TAG through the forge API, at whatever
+          # HEAD happens to be — a tag no test ever passed on. Failure
+          # logs mirror only onto releases that already exist; minting
+          # belongs to the release flow alone.
+          echo "::error::no release v$VERSION yet — failure logs stay in CI (a failure path never mints a tag/release)"
+          exit 0
+        }
+        ID=$(echo "$RELEASE" | jq -r '.id')
+        [ -n "$ID" ] && [ "$ID" != "null" ] || { echo "::error::no release id for v$VERSION"; exit 0; }
+        for LOGPATH in .ci/*.log; do
+          # glob, not a named list — a glob survives parent renames
+          # proved a hardcoded roster silently starves new daemons of their
+          # failure mirror; every *-build.log gets attached, whoever wrote it
+          [ -f "$LOGPATH" ] || continue
+          LOG=$(basename "$LOGPATH")
+          # NOTE: no dollar-brace parameter expansion anywhere in this file —
+          # the woodpecker template pre-expands those sequences to nothing
+          ASSET=$(printf '%s' "$LOG" | sed 's/\.log$//')-failure.log
+          EXISTING=$(echo "$RELEASE" | jq -r --arg a "$ASSET" '.assets[]? | select(.name == $a) | .id')
+          if [ -n "$EXISTING" ]; then
+            # REPLACE, never skip: a stale
+            # same-named log from an earlier failure SHADOWS the current one —
+            # the reader gets yesterday's errors. Logs are diagnostic, unlike
+            # the immutable binaries (which ear-release-asset still skips).
+            echo "$ASSET already on v$VERSION (asset id $EXISTING) — replacing with the current failure"
+            curl -sf --max-time 30 -X DELETE -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" \
+                 "http://$(printenv GITEA_HOST)/api/v1/repos/$CI_REPO/releases/$ID/assets/$EXISTING"
+          fi
+          tail -c 8000 "$LOGPATH" > .ci/$ASSET
+          curl -sf --max-time 60 -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" \
+               -F "attachment=@.ci/$ASSET" \
+               "http://$(printenv GITEA_HOST)/api/v1/repos/$CI_REPO/releases/$ID/assets?name=$ASSET" >/dev/null
+          echo "attached $ASSET to release v$VERSION (release id $ID)"
+        done
+
+  ci-report:
+    image: alpine:3.20
+    # end of the DAG like ci-failure-report — an end-evaluated failure gate.
+    # image-build-push is not a dependency for the same reason as above: it
+    # never runs in a push pipeline.
+    depends_on: [verify, security-scan, daemon-jar, ear-build, ear-build-musl, bridge-build, bridge-build-musl, gateway-build, gateway-build-musl]
+    when:
+      - event: push
+        branch: main
+        status: failure
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    environment:
+      CHORUX_DAEMON_URL:
+        from_secret: CHORUX_DAEMON_URL
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+    commands:
+      - |
+        # The CI's own channel (session is identity): on failure the
+        # pipeline joins the chorux room as handle `ci` and speaks the
+        # failing build's tail, where the standing daemon's stream
+        # delivers it in seconds.
+        #
+        # ARMED: the repo secret CHORUX_DAEMON_URL (the standing daemon's
+        # MCP endpoint URL) is set — the environment declaration above
+        # consumes it. Woodpecker 3.19 hard-fails the whole DAG when a
+        # declared from_secret is absent, so the secret and the
+        # declaration must stay in step: remove one, remove both.
+        set -euo pipefail
+        apk add --no-cache curl jq >/dev/null
+        if [ -z "$(printenv CHORUX_DAEMON_URL)" ]; then
+          echo "::error::CHORUX_DAEMON_URL secret missing (repo setting: the standing daemon's http://<host>:8080/mcp) — room report skipped"
+          exit 0
+        fi
+        D="$(printenv CHORUX_DAEMON_URL)"
+        # hardened curls: a transient daemon/network hiccup must degrade to the
+        # named guard below, never kill the step silently under set -e (the
+        # 602 drill failure class: curl -sf + pipefail dies before the guard)
+        SID=$( { curl -sf --max-time 15 -D - -o /dev/null -X POST "$D" \
+             -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci","version":"0.1.0"}}}' \
+             || true; } | awk 'tolower($1)=="mcp-session-id:"{gsub("\r","");print $2}')
+        [ -n "$SID" ] || { echo "::error::no MCP session from the daemon — room report skipped"; exit 0; }
+        # every tools/call is BODY-checked, never HTTP-status-checked: MCP
+        # errors ride HTTP 200 with a JSON-RPC error payload (the 603 receipt:
+        # the join was refused — the ci handle still held by a live claim — the
+        # say bounced "not in room", and the step still printed "spoken"; the
+        # wall carried no ci say at 02:40:15Z, the step log's success was false).
+        # The NOTIFICATION is the one lawful exception: id-less, servers may
+        # answer 202 with an EMPTY body — status-only for it, receipt for the rest
+        # (the 618 receipt: the guard fired on the notification's empty 202).
+        R=$(curl -sf --max-time 15 -X POST "$D" -H "Mcp-Session-Id: $SID" \
+             -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+             -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' || true)
+        case "$R" in *'"error"'*)
+          echo "::error::initialized notification answered with an error body: $R"
+          exit 1;; esac
+        R=$(curl -sf --max-time 15 -X POST "$D" -H "Mcp-Session-Id: $SID" \
+             -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+             -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"join","arguments":{"group":"chorux","handle":"ci"}}}' || true)
+        case "$R" in *'"error"'*)
+          echo "::error::room entry refused — the say cannot land: $R"
+          exit 1;; esac
+        case "$R" in *'"result"'*) ;; *)
+          echo "::error::no result receipt for the join: $( [ -n "$R" ] && printf '%s' "$R" || printf '%s' '<empty>' )"
+          exit 1;; esac
+        TAIL=$(tail -c 1200 .ci/ear-build.log 2>/dev/null || echo "no ear-build log captured")
+        printf '%s' "$TAIL" | jq -Rs --arg v "$CI_COMMIT_SHA" \
+             '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"say","arguments":{"group":"chorux","handle":"ci","text":("ci: ear-build failed at " + $v + " — cargo tail: " + .)}}}' > /tmp/ci-say.json
+        R=$(curl -sf --max-time 15 -X POST "$D" -H "Mcp-Session-Id: $SID" \
+             -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+             -d @/tmp/ci-say.json || true)
+        case "$R" in *'"error"'*)
+          echo "::error::say refused — the room report did not land: $R"
+          exit 1;; esac
+        case "$R" in *'"result"'*) ;; *)
+          echo "::error::no result receipt for the say — treating as not-landed: $( [ -n "$R" ] && printf '%s' "$R" || printf '%s' '<empty>' )"
+          exit 1;; esac
+        echo "ci-report: failure tail spoken into the room (handle ci)"
+
+  ci-chatops-failure:
+    image: alpine:3.20
+    # Red-only, author-only ChatOps notification: on a red push or PR
+    # pipeline, CI notifies ONLY the authoring seat carried in the commit's
+    # 'Chorux-Seat:' trailer (no @swarm-alert, no @all, and no green drop
+    # broadcasts). If the commit carries no derivable Chorux-Seat route,
+    # ci/chatops-failure.sh logs AUTHOR-ROUTE-MISSING in CI and skips the
+    # room post so unrelated agents are never woken.
+    depends_on: [verify, security-scan, daemon-jar, ear-build, ear-build-musl, bridge-build, bridge-build-musl, gateway-build, gateway-build-musl]
+    when:
+      - event: push
+        branch: main
+        status: failure
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    environment:
+      CHATOPS_GROUP: epic-teams
+      # 2026-11-22: handle renamed ci -> ci-chatops. The law is ONE live
+      # claim per handle across ALL rooms, so the ci-report step (seating
+      # `ci` in the chorux room) and this step contended for the same
+      # global handle — whichever joined first won, the other's join was
+      # refused (the 618 receipt, caught by the body-check). Distinct
+      # handles per broadcast seat.
+      CHATOPS_HANDLE: ci-chatops
+      # ARMED 2026-11-22: the repo secret CHORUX_DEV_URL is set — the value
+      # lives ONLY in the secret (the operator-managed config surface), never
+      # in this tree. The ci-report law holds: secret and declaration stay in
+      # step — remove one, remove both. ci/release-config-control.sh's
+      # report_destination rule enforces both directions: this declaration
+      # must be read by the body it execs, and that read must be named
+      # explicitly (no helper variable, no literal here).
+      CHORUX_DEV_URL:
+        from_secret: CHORUX_DEV_URL
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+    commands:
+      - |
+        # POSIX sh only: the body lives in ci/chatops-failure.sh, exec'd
+        # through its own /bin/sh shebang — the security-scan step's own
+        # invocation shape. The notification is best-effort: a failure to post
+        # logs itself and never fails this step — the red verdict belongs
+        # to the failing build, not to the messenger. git is installed for
+        # the author-route read: the @-tag resolves to the seat handle in
+        # the commit's Chorux-Seat trailer (card d415ad66).
+        set -eu
+        apk add --no-cache curl jq git >/dev/null
+        ci/chatops-failure.sh || echo '::error::chatops notification failed (best-effort — the build verdict is unchanged)'
+
+  ci-chatops-pr-failure:
+    image: alpine:3.20
+    # Sibling of ci-chatops-failure for pull_request pipelines (depends only
+    # on steps that run on pull_request so Woodpecker never rejects filtered
+    # push-only deps). Red-only, author-only via Chorux-Seat trailer.
+    depends_on: [verify, security-scan, daemon-jar, ear-build, gateway-build, duplex-e2e, seat-identity-e2e, gateway-e2e]
+    when:
+      - event: pull_request
+        status: failure
+        path:
+          exclude: ["docs/**", "cards/**", "**/*.md"]
+    environment:
+      CHATOPS_GROUP: epic-teams
+      CHATOPS_HANDLE: ci-chatops-pr
+      CHORUX_DEV_URL:
+        from_secret: CHORUX_DEV_URL
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+    commands:
+      - |
+        set -eu
+        apk add --no-cache curl jq git >/dev/null
+        ci/chatops-failure.sh || echo '::error::chatops PR notification failed (best-effort — the build verdict is unchanged)'
+
+  post-deploy-paw:
+    name: post-deploy Paw full-system browser suite
+    image: node:22-bookworm
+    when:
+      - event: [deployment, manual]
+    environment:
+      POST_DEPLOY_PAW_ENVIRONMENTS:
+        from_secret: POST_DEPLOY_PAW_ENVIRONMENTS
+      GITEA_PUSH_TOKEN:
+        from_secret: GITEA_PUSH_TOKEN
+      PAW_HEADLESS: "1"
+      PAW_ARTIFACT_DIR: .ci/post-deploy-paw
+      CHROME_BIN: chromium
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "4"
+            memory: "4Gi"
+    commands:
+      - |
+        set -eu
+        [ -n "$(printenv POST_DEPLOY_PAW_ENVIRONMENTS)" ] || { echo "::error::POST_DEPLOY_PAW_ENVIRONMENTS secret is required (JSON array of {name,url})"; exit 1; }
+        [ -n "$(printenv GITEA_PUSH_TOKEN)" ] || { echo "::error::GITEA_PUSH_TOKEN secret is required for post-deploy evidence upload"; exit 1; }
+        [ -n "$CI_REPO_URL" ] || { echo "::error::CI_REPO_URL is required to derive the Gitea API origin"; exit 1; }
+        [ -n "$CI_REPO_OWNER" ] || { echo "::error::CI_REPO_OWNER is required for evidence upload"; exit 1; }
+        [ -n "$CI_COMMIT_SHA" ] || { echo "::error::CI_COMMIT_SHA is required for the immutable evidence package version"; exit 1; }
+        apt-get update -qq
+        apt-get install -y --no-install-recommends chromium ca-certificates curl >/dev/null
+        node ci/post-deploy-paw.mjs
+        [ -f .ci/post-deploy-paw/summary.json ] || { echo "::error::post-deploy harness did not produce .ci/post-deploy-paw/summary.json"; exit 1; }
+        FORGE_ORIGIN=$(node -e 'const u = new URL(process.env.CI_REPO_URL); process.stdout.write(u.origin)')
+        find .ci/post-deploy-paw -type f | sort | while read -r file; do
+          rel=$(printf '%s' "$file" | sed 's#^\.ci/post-deploy-paw/##')
+          echo "post-deploy evidence: $rel"
+          curl -fsS -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" --upload-file "$file" "$FORGE_ORIGIN/api/packages/$CI_REPO_OWNER/generic/paw-post-deploy/$CI_COMMIT_SHA/$rel"
+        done
+
+  post-deploy-real-agent-dialogue:
+    name: post-deploy real-agent bidirectional dialogue
+    image: alpine/k8s:1.31.4
+    when:
+      - event: [deployment, manual]
+    environment:
+      REAL_AGENT_DIALOGUE_ENVIRONMENTS:
+        from_secret: REAL_AGENT_DIALOGUE_ENVIRONMENTS
+      KUBECONFIG:
+        from_secret: KUBECONFIG
+      GITEA_PUSH_TOKEN:
+        from_secret: GITEA_PUSH_TOKEN
+    backend_options:
+      kubernetes:
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+    commands:
+      - |
+        set -eu
+        [ -n "$(printenv REAL_AGENT_DIALOGUE_ENVIRONMENTS)" ] || { echo "::error::REAL_AGENT_DIALOGUE_ENVIRONMENTS secret is required (explicit JSON array)"; exit 1; }
+        [ -n "$(printenv KUBECONFIG)" ] || { echo "::error::KUBECONFIG secret is required for the real-agent dialogue gate"; exit 1; }
+        [ -n "$(printenv GITEA_PUSH_TOKEN)" ] || { echo "::error::GITEA_PUSH_TOKEN secret is required for evidence upload"; exit 1; }
+        [ -n "$CI_REPO_URL" ] || { echo "::error::CI_REPO_URL is required to derive the Gitea API origin"; exit 1; }
+        [ -n "$CI_REPO_OWNER" ] || { echo "::error::CI_REPO_OWNER is required for evidence upload"; exit 1; }
+        [ -n "$CI_COMMIT_SHA" ] || { echo "::error::CI_COMMIT_SHA is required for the immutable evidence package version"; exit 1; }
+        mkdir -p .ci
+        umask 077
+        printf '%s' "$(printenv KUBECONFIG)" > .ci/kubeconfig
+        export KUBECONFIG="$PWD/.ci/kubeconfig"
+        apk add --no-cache python3 >/dev/null
+        python3 ci/real_agent_dialogue_runner.py --artifacts .ci/real-agent-dialogue --repeats 3
+        [ -f .ci/real-agent-dialogue/summary.json ] || { echo "::error::real-agent dialogue harness did not produce summary.json"; exit 1; }
+        FORGE_ORIGIN=$(python3 -c 'import os,urllib.parse; u=urllib.parse.urlsplit(os.environ["CI_REPO_URL"]); print(u.scheme + "://" + u.netloc)')
+        find .ci/real-agent-dialogue -type f | sort | while read -r file; do
+          rel=$(printf '%s' "$file" | sed 's#^\.ci/real-agent-dialogue/##')
+          echo "real-agent dialogue evidence: $rel"
+          curl -fsS -H "Authorization: token $(printenv GITEA_PUSH_TOKEN)" --upload-file "$file" "$FORGE_ORIGIN/api/packages/$CI_REPO_OWNER/generic/real-agent-dialogue/$CI_COMMIT_SHA/$rel"
+        done

@@ -1,0 +1,106 @@
+@startuml
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:e3b1a4f2-8c6d-4a92-9f15-2d7c8e0b6a31]]
+' [[card:0196bb7f-e4e4-40e4-b898-fbd3110601b3]]
+' [[card:d7e2f90a-3c58-41b7-9a64-2f5c81e0b4a9]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/SeatClaims.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/LedgerJournal.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/LedgerStore.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/RedisRoomEventBus.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/NamespaceRegistry.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/PlaneDirectoryHeartbeat.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/transport/xmpp/XmppEventTransport.kt]]
+' [[depicts:gateway/src/redis_dir.rs]]
+' [[depicts:gateway/src/main.rs]]
+' [[references:docs/17-universe-topology.md]]
+' [[references:docs/diagrams/21-post-deploy-component-connections.puml]]
+title Universe topology — three isolated planes (each HA on its own Redis), one rail
+top to bottom direction
+skinparam packageStyle rectangle
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — the universe & its truth
+  <back:#FFF4CC> outboard </back> — client side: ears,
+  adapters, observers, front doors
+  plain — sessions & judgment; no house claim
+end legend
+
+package "universe: dev — HA replicas on plane Redis" as DEV <<infra>> {
+  [shared Redis SeatClaims\nroom/SeatClaims.kt] as DEVCLAIM
+  [hash-chained Redis ledger\nchorux:dev:ledger:<group>\nroom/LedgerStore.kt] as DEVLEDGER
+  [rail mirror account (own nick)\ntransport/xmpp/XmppEventTransport.kt] as DEVMIRROR
+  [per-env front door\n(ClientIP affinity, RollingUpdate)] as DEVDOOR
+  DEVDOOR --> DEVCLAIM : MCP
+  DEVCLAIM --> DEVLEDGER : atomic CAS + Pub/Sub fanout
+  DEVLEDGER ..> DEVMIRROR : mirror (loop-guarded,\nrail/<handle> ingress)
+}
+
+package "universe: test — HA replicas on plane Redis" as TEST <<infra>> {
+  [shared Redis SeatClaims] as TESTCLAIM
+  [hash-chained Redis ledger\nown Redis DB] as TESTLEDGER
+  [rail mirror account (own nick)] as TESTMIRROR
+  [per-env front door\n(ClientIP affinity, RollingUpdate)] as TESTDOOR
+  TESTDOOR --> TESTCLAIM : MCP
+  TESTCLAIM --> TESTLEDGER : atomic CAS + Pub/Sub fanout
+  TESTLEDGER ..> TESTMIRROR : mirror (loop-guarded,\nrail/<handle> ingress)
+}
+
+package "universe: prod — HA replicas on plane Redis" as PROD <<infra>> {
+  [shared Redis SeatClaims] as PRODCLAIM
+  [hash-chained Redis ledger\nown Redis DB] as PRODLEDGER
+  [rail mirror account (own nick)] as PRODMIRROR
+  [per-env front door\n(ClientIP affinity, RollingUpdate)] as PRODDOOR
+  PRODDOOR --> PRODCLAIM : MCP
+  PRODCLAIM --> PRODLEDGER : atomic CAS + Pub/Sub fanout
+  PRODLEDGER ..> PRODMIRROR : mirror (loop-guarded,\nrail/<handle> ingress)
+}
+
+[shared XMPP MUC rail\nsame conference domain] as RAIL <<infra>>
+[same-named rooms = TWIN\nparallel rooms, never one room] as TWIN
+
+DEVMIRROR --> RAIL : verbatim group name
+TESTMIRROR --> RAIL : verbatim group name
+PRODMIRROR --> RAIL : verbatim group name
+RAIL --> TWIN : name-mapped, loop-guarded\nper daemon
+
+[star node: one client, N sessions\none claim per daemon, never a router] as STAR <<outboard>>
+[probe / human reading the rail\nsees the union, not one universe] as OBS <<outboard>>
+[ears: one per host, per-seat base] as EARS <<outboard>>
+
+STAR --> DEVDOOR : own MCP session
+STAR --> TESTDOOR : own MCP session
+STAR --> PRODDOOR : own MCP session
+OBS --> RAIL : reads mirrored traffic
+TWIN ..> OBS : parallel rooms visible\nas union on rail
+OBS ..> DEVDOOR : census via daemon pulse
+EARS --> DEVDOOR : SSE tap per seat base
+EARS --> TESTDOOR : SSE tap per seat base
+EARS --> PRODDOOR : SSE tap per seat base
+
+DEVLEDGER -[hidden]right- TESTLEDGER
+TESTLEDGER -[hidden]right- PRODLEDGER
+
+note bottom of RAIL
+  Ruling (docs/17 + v0.7.33 HA amendment): cross-universe isolation
+  is absolute — dev, test, and prod keep disjoint Redis stores,
+  disjoint plane literals, and zero cross-universe federation.
+  Within ONE universe, chorux.ledger.backend=redis places room ledgers,
+  live SeatClaims, HolderLiveness, and NamespaceRegistry in that
+  universe's single durable Redis store so stateless HA replicas
+  (replicas >= 2, RollingUpdate) serve concurrently with Pub/Sub SSE
+  fanout (RedisRoomEventBus.kt) and zero RAM-vs-Redis split-brain.
+  An optional multi-universe gateway (chorux-gateway + directory Redis,
+  diagram 21) only routes to each universe's front door and recovers
+  client MCP sessions — it never merges universes.
+end note
+@enduml

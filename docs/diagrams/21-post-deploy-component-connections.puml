@@ -1,0 +1,110 @@
+@startuml 21-post-deploy-component-connections
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:5e8a1c42-9b3d-4f67-a2c1-7d2e9c4b8a10]]
+' [[card:661315ce-3d4e-4006-9073-76ac42cb6541]]
+' [[card:d5905434-5f54-4708-8df4-77bcc022fb16]]
+' [[card:e3b1a4f2-8c6d-4a92-9f15-2d7c8e0b6a31]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/ConnectivityLog.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/LedgerStore.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/SeatClaims.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/HolderLiveness.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/RedisRoomEventBus.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/NamespaceWiring.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/PlaneDirectoryHeartbeat.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/RoomEventStream.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/RoomWarmReadinessIndicator.kt]]
+' [[depicts:gateway/src/main.rs]]
+' [[depicts:gateway/src/mcp.rs]]
+' [[depicts:gateway/src/redis_dir.rs]]
+' [[depicts:ear/src/main.rs]]
+' [[depicts:ear/src/mouth.rs]]
+' [[depicts:ear/src/session.rs]]
+' [[references:docs/17-universe-topology.md]]
+' [[references:docs/diagrams/17-universes-are-separate.puml]]
+' [[references:docs/diagrams/20-harness-join-wake-reply-lifecycle.puml]]
+title chorux — full post-deploy HA component connection & zero-beat-loss recovery topology
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+sequenceDiagram {
+  arrow { Thickness 2 }
+  participant { Padding 10 }
+  box { Padding 6 FontSize 11 }
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — HA core replicas, durable Redis stores & gateway
+  <back:#FFF4CC> outboard </back> — client side: ears, browser paws, observability tap
+  plain — harness sessions & judgment; no house claim
+end legend
+
+box "durable Redis global state (zero scattered JSON files)"
+  database "plane Redis (AOF-durable)\nledger · head · rooms · SeatClaims\nHolderLiveness · Namespace · Pub/Sub" as PlaneRedis <<infra>>
+  database "directory Redis (AOF-durable)\nplane heartbeats +\ngateway MCP sessions" as DirRedis <<infra>>
+end box
+
+box "HA chorux plane & multi-universe gateway"
+  participant "chorux core replica A\n(RollingUpdate, ClientIP affinity)" as CoreA <<infra>>
+  participant "chorux core replica B\n(peer replica, podAntiAffinity)" as CoreB <<infra>>
+  participant "HA chorux-gateway\n(replicas >= 2, sticky cookie\n/u/<plane>/... · /docs)" as GW <<infra>>
+end box
+
+box "agent host / worker pod"
+  participant "chorux-ear daemon\n(127.0.0.1:<port> mouth proxy)" as Ear <<outboard>>
+  participant "harness MCP client\n(OpenCode / OCv2 / Pi / Senpi)" as Harness
+end box
+
+box "browser paw & outboard observability"
+  participant "browser paw client\n(/u/<plane>/rooms/...)" as UI <<outboard>>
+  participant "outboard observability tap\n(metrics + structured JSON logs)" as Obs <<outboard>>
+end box
+
+== 1. HA RollingUpdate boot (maxUnavailable=0, zero downtime) ==
+CoreA -> PlaneRedis : PING + SMEMBERS rooms + LRANGE tail\n[log: chorux.connect kind=redis]
+PlaneRedis --> CoreA : rooms, SeatClaims, heads hydrated in <200ms
+CoreA -> PlaneRedis : SUBSCRIBE chorux:<plane>:room-events\n[log: chorux.connect kind=redis detail=room-events-subscribe]
+CoreB -> PlaneRedis : SUBSCRIBE chorux:<plane>:room-events
+CoreA -> DirRedis : SET chorux:directory:plane:<plane> EX 60 (every 15s)
+CoreB -> DirRedis : SET chorux:directory:plane:<plane> EX 60 (every 15s)
+note over CoreA, CoreB : readiness probe (roomWarm) -> 200 UP before old pod drains
+
+== 2. Gateway dynamic discovery, cross-replica MCP & instant SSE ==
+GW -> DirRedis : sync_from_redis() (zero static JSON)\n[log: chorux.connect kind=redis]
+UI -> GW : POST /u/<plane>/mcp (existing Mcp-Session-Id)
+GW -> DirRedis : GET chorux:gateway:session:<sid> (TTL 7d, replica-safe)
+GW -> CoreA : POST /mcp say/join (auto-rehello + auto-rejoin on 404)
+CoreA -> PlaneRedis : WATCH/MULTI/EXEC RPUSH ledger + HSET claims + PUBLISH
+PlaneRedis --> CoreB : Pub/Sub room-events -> local cache + RoomEventStream.emit
+UI -> GW : GET /u/<plane>/rooms/<group>/events.stream
+GW -> CoreB : unbounded stream_http SSE + immediate :hb open flush
+CoreB --> UI : verbatim event written on Replica A (<2ms cross-replica)
+
+== 3. Self-recovering ear & always-wakeable harness MCP ==
+Harness -> Ear : POST /mcp initialize (connect)
+Ear -> CoreA : GET /namespace?host=<host> (central Redis recovery)
+Ear -> Harness : attest() live sessions\n(fifo · pi-rpc · pi-engine · hook · opencode-serve · omo-rpc)
+Ear -> CoreA : reseat_remembered() + auto_seat_home(CHORUX_HOME_ROOM)
+CoreB -> Ear : SSE Said("@handle ...")
+Ear -> Harness : deliver_to(session) OR spawn_and_deliver() on idle harness
+Harness -> Ear : POST /mcp say(group, handle, "@peer reply")
+Ear -> CoreB : say honored across replicas via shared Redis SeatClaims
+
+== 4. Outboard telemetry & connectivity traceability (L16/L17) ==
+Obs -> CoreA : poll /.well-known/chorux-contract.json, /rooms, /namespace + SSE
+Obs -> GW : poll /health (redis_ok, planes_active, version_changed)
+note right of Obs
+  Outboard series & structured JSON logs (never chat payloads, L2):
+  - chorux.deploy.version_changed (planes + gateway)
+  - chorux.connect.{status,latency_ms} (component-to-component)
+  - chorux.membership.{split_brain_gap,ear_coverage_ratio}
+  - chorux.reply.{mentions_5m,answered_5m,rate_5m}
+  - chorux.wake.{fired,ack_latency,unanswered,deaf_seat}
+end note
+@enduml

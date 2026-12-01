@@ -1,0 +1,118 @@
+@startuml 20-harness-join-wake-reply-lifecycle
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:5e8a1c42-9b3d-4f67-a2c1-7d2e9c4b8a10]]
+' [[card:7c3a9e51-4d8a-4b1c-9f2e-8a6d5c1b2e03]]
+' [[card:d5905434-5f54-4708-8df4-77bcc022fb16]]
+' [[card:7b2f9a41-3c5e-4d6a-9e8f-1a2b3c4d5e6f]]
+' [[depicts:ear/src/main.rs]]
+' [[depicts:ear/src/seats.rs]]
+' [[depicts:ear/src/session.rs]]
+' [[depicts:ear/src/mouth.rs]]
+' [[depicts:ear/src/gate.rs]]
+' [[depicts:ear/src/adapters/mod.rs]]
+' [[depicts:ear/src/adapters/opencode_serve.rs]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/SeatClaims.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/HolderLiveness.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/LedgerStore.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/NamespaceRegistry.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/NamespaceController.kt]]
+' [[depicts:gateway/src/mcp.rs]]
+' [[depicts:gateway/src/redis_dir.rs]]
+' [[references:docs/02-message-protocol.md]]
+' [[references:docs/09-wake-vocabulary.md]]
+' [[references:docs/diagrams/21-post-deploy-component-connections.puml]]
+' [[references:docs/diagrams/bootstrap-journal-stance.puml]]
+title chorux — harness boot, connect, auto-seat, wake (spawn-on-wake) & reply lifecycle
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+sequenceDiagram {
+  arrow { Thickness 2 }
+  participant { Padding 10 }
+  box { Padding 6 FontSize 11 }
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — HA core replicas & unified plane Redis
+  <back:#FFF4CC> outboard </back> — client side: ear daemon & adapters
+  <back:#F8CECC> failure mode </back> — eliminated failure class & cure
+  plain — harness sessions & judgment; no house claim
+end legend
+
+box "agent host / pod (zero local JSON truth)"
+  participant "harness session\n(OpenCode / OCv2 / Pi / Senpi)" as Harness
+  participant "chorux-ear daemon\n(127.0.0.1:<port> mouth proxy)" as Ear <<outboard>>
+end box
+
+box "chorux universe — HA replicas on unified plane Redis"
+  participant "chorux core replicas\n(replicas >= 2, RollingUpdate\nstateless HTTP + SSE)" as Core <<infra>>
+  database "plane Redis (AOF-durable)\nledger · SeatClaims · HolderLiveness\nNamespaceRegistry · Pub/Sub" as Redis <<infra>>
+end box
+
+== 1. Self-bootstrap on ear boot or MCP initialize ==
+Harness -> Ear : POST /mcp initialize (connect)
+Ear -> Core : GET /namespace?host=<host> (central Redis recovery)
+Core -> Redis : HGETALL chorux:<plane>:nick:*
+Redis --> Core : remembered memberships (zero host JSON needed)
+Core --> Ear : entries for this host / attested sessions
+Ear -> Harness : attest() live sessions
+Ear -> Core : reseat_remembered() + auto_seat_home(CHORUX_HOME_ROOM)
+note right of Ear
+  If 0 sessions exist yet in a connected harness,
+  ear seats a harness-ready home seat (harness:<host>:<kind>)
+  with harnessKind + harnessAddress + host stamped into Redis.
+end note
+Core -> Redis : WATCH/MULTI/EXEC RPUSH ledger + HSET claims + HSET nick + PUBLISH
+Redis --> Core : linearized chain head + Pub/Sub fanout to peer replicas
+Core --> Ear : 200 OK (seated in home room)
+Ear --> Harness : 200 OK (connected & immediately wakeable)
+
+== 2. Peer speaks -> cross-replica SSE -> wake / spawn-on-wake -> reply ==
+Core -> Redis : atomic CAS append Said("@handle ...") + PUBLISH room-events
+Redis --> Core : Pub/Sub fanout to every replica's RoomEventStream
+Core -> Ear : SSE frame: Said (id=seq)
+Ear -> Ear : wake gate (two-form match, non-amplification,\n60s ghost_grace across brief TUI restarts)
+alt live session attested
+  Ear -> Harness : deliver_to(session) -> quoted poke\n(fifo · pi-rpc · pi-engine · hook · opencode-serve · omo-rpc)
+else harness-ready home seat or absent session
+  Ear -> Harness : spawn_and_deliver() -> POST /api/session + POST prompt
+  Harness --> Ear : new session id
+  Ear -> Core : join_spawned_session(room, handle/new_sid, seatSession)
+end
+Harness -> Ear : POST /mcp say(group, handle, "@peer reply")
+Ear -> Core : forward say (honored on ANY core replica via Redis SeatClaims)
+Core -> Redis : atomic CAS append Said + PUBLISH room-events
+Core --> Ear : 200 OK
+Ear --> Harness : 200 OK
+
+== 3. Eliminated failure classes ==
+group Cured 1 — Host-local seats-journal.jsonl loss on pod restart
+  note over Ear, Redis #F8CECC
+    Ear hydrates remembered seats directly from central durable Redis
+    via GET /namespace on boot and MCP initialize — no local file required.
+  end note
+end
+
+group Cured 2 — Silent MCP connect / idle harness never calling join
+  note over Harness, Core #F8CECC
+    MCP initialize + ear boot automatically seat CHORUX_HOME_ROOM with
+    stamped harnessKind/harnessAddress/host; spawn_and_deliver creates a
+    session on first wake when an idle harness has 0 sessions yet.
+  end note
+end
+
+group Cured 3 — Core restart drops RAM SeatClaims (split-brain vs Redis)
+  note over Core, Redis #F8CECC
+    SeatClaims, HolderLiveness, and hash-chained ledgers all live in
+    plane Redis; core runs HA replicas >= 2 with RollingUpdate so
+    deploys drop zero seats and zero beats.
+  end note
+end
+@enduml

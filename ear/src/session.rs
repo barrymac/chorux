@@ -1,0 +1,2626 @@
+//! session.rs — the claim, carried by the ear (docs/14).
+//!
+//! The ear opens ONE upstream MCP connection per session per universe and
+//! holds that connection's `Mcp-Session-Id` beside the seat record. A
+//! session's handle-bearing calls ride the connection that holds its claim,
+//! so say-as-held is true per session rather than per harness process, a
+//! harness restart drops nothing (the claim never lived on the harness's
+//! connection), and release is deterministic (L19: closing that one
+//! connection releases the session's seats in every room of that universe).
+//!
+//! The mouth reads the tool name and the `handle` argument only — syntax,
+//! never `text` (L2). This module is the decision half of that: which session
+//! a call belongs to, whether a harness stands behind it, and which
+//! connection carries it.
+//!
+//! Registration is never invented here. A seat is recorded only for a `join`
+//! the session ITSELF sent through the mouth, and only once a harness attests
+//! that the session exists — docs/14: *a seat without a session behind it is
+//! a ghost*, and *the ear never seats on anyone's behalf*.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::adapters::HarnessAdapter;
+use crate::seats::{Registry, Reconcile, SeatName, SeatRef, Step, Transition};
+
+/// Wall-clock milliseconds — the same unit `seats.rs` decays in. A clock
+/// before the epoch is reported as 0 rather than panicking: the ear must not
+/// die over a clock, and 0 is a loud silence, not a plausible time.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The bounded retirement window (docs/14: *the seat's retirement*).
+///
+/// A seat whose liveness probes fail is a dead elder — an EXPECTED, quiet skip
+/// while the window stands. But a TOTALLY deleted session fails every probe
+/// forever, so the quiet window alone re-arms eternally and concludes nothing.
+/// Two numbers make it a conclusion: the failures must be CONSECUTIVE (any
+/// landed probe clears them) and span at least `span`. Both are the caller's
+/// — stated at start like every other ear policy, never buried here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retirement {
+    pub failures: usize,
+    pub span: Duration,
+}
+
+impl Retirement {
+    /// Refuses loud: fewer than two failures cannot span anything, and a zero
+    /// span would retire on the first retry inside one quiet window.
+    pub fn new(failures: usize, span: Duration) -> Result<Self, String> {
+        if failures < 2 {
+            return Err(format!(
+                "retirement window: {failures} failed probe(s) cannot accumulate — want at least 2"
+            ));
+        }
+        if span.is_zero() {
+            return Err(
+                "retirement window: a zero span retires on retries inside one quiet window — want a real duration"
+                    .into(),
+            );
+        }
+        Ok(Retirement { failures, span })
+    }
+}
+
+/// One failed probe as the ear observed it: when it happened, and the
+/// adapter's verdict VERBATIM — an HTTP status, a refused connection, a
+/// timeout. The ear records the adapter's own words and never parses them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeFailure {
+    pub at_ms: u64,
+    pub verdict: String,
+}
+
+/// The closure evidence a retirement carries: which probes, when, and what
+/// each inject answered. This is what the ear's state dir keeps, beside the
+/// watermarks, so the terminal state is auditable and never silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetirementEvidence {
+    pub session: String,
+    pub window: Retirement,
+    pub probes: Vec<ProbeFailure>,
+}
+
+impl RetirementEvidence {
+    /// The window the failures actually spanned (first to last probe).
+    pub fn spanned_ms(&self) -> u64 {
+        let first = self.probes.first().map(|p| p.at_ms).unwrap_or(0);
+        let last = self.probes.last().map(|p| p.at_ms).unwrap_or(0);
+        last.saturating_sub(first)
+    }
+}
+
+/// What the ear knows about one probed session: its quiet window and the
+/// consecutive failures since the last landing.
+struct ProbeState {
+    quiet_until_ms: u64,
+    failures: Vec<ProbeFailure>,
+}
+
+/// The storm guard for claim-less elders (docs/09, docs/14) and the bounded
+/// window that turns a guard into a conclusion.
+///
+/// A bare-nick wake is still ATTEMPTED at an elder — the inject IS the
+/// liveness probe — so a dead elder would otherwise cost one failed inject per
+/// room line that names it. One failed probe quiets that session for
+/// `backoff`; a landed probe (the session is alive, its turn starts, its
+/// harness re-claims as its own reflex) clears the entry at once. Keyed per
+/// session, not per seat: the inject is one call to one session, however many
+/// rooms that session stands in.
+///
+/// Failures accumulate. When `retirement` is met — consecutive failures
+/// spanning the window — the entry is CONSUMED and the evidence returned: the
+/// session is totally gone and the caller retires its seats. A returning
+/// session starts from zero, exactly like a session never seen.
+pub struct ElderProbes {
+    backoff_ms: u64,
+    retirement: Retirement,
+    state: Mutex<HashMap<String, ProbeState>>,
+}
+
+impl ElderProbes {
+    pub fn new(backoff: Duration, retirement: Retirement) -> Self {
+        ElderProbes {
+            backoff_ms: backoff.as_millis() as u64,
+            retirement,
+            state: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The window a failed probe buys its session (stated at start, like every
+    /// other ear policy).
+    pub fn backoff(&self) -> Duration {
+        Duration::from_millis(self.backoff_ms)
+    }
+
+    /// May this session be probed at `now_ms`? False while a failed probe's
+    /// window is still open. A session never probed is always probeable.
+    pub fn may_probe(&self, session: &str, now_ms: u64) -> bool {
+        let state = self.state.lock().expect("elder probes poison");
+        state
+            .get(session)
+            .is_none_or(|s| now_ms >= s.quiet_until_ms)
+    }
+
+    /// The inject failed: no session answers behind this id. Quiet it for the
+    /// window so the next lines cost nothing, and — only when `counts` — record
+    /// the failure. Returns the closure evidence exactly once, when the bounded
+    /// window is met; the caller then retires the seat. `None` on every earlier
+    /// failure, and always when the refusal is not an answer (`counts = false`:
+    /// an adapter that cannot prove liveness has told us nothing about death).
+    pub fn probe_failed(
+        &self,
+        session: &str,
+        now_ms: u64,
+        verdict: &str,
+        counts: bool,
+    ) -> Option<RetirementEvidence> {
+        let mut state = self.state.lock().expect("elder probes poison");
+        let entry = state.entry(session.to_string()).or_insert_with(|| ProbeState {
+            quiet_until_ms: 0,
+            failures: Vec::new(),
+        });
+        entry.quiet_until_ms = now_ms.saturating_add(self.backoff_ms);
+        if !counts {
+            return None;
+        }
+        entry.failures.push(ProbeFailure {
+            at_ms: now_ms,
+            verdict: verdict.to_string(),
+        });
+        let first = entry.failures.first().map(|f| f.at_ms).unwrap_or(now_ms);
+        let spanned = now_ms.saturating_sub(first);
+        if entry.failures.len() >= self.retirement.failures
+            && spanned >= self.retirement.span.as_millis() as u64
+        {
+            let probes = std::mem::take(&mut entry.failures);
+            state.remove(session);
+            return Some(RetirementEvidence {
+                session: session.to_string(),
+                window: self.retirement,
+                probes,
+            });
+        }
+        None
+    }
+
+    /// The inject landed: the session is alive. Its harness re-claims on the
+    /// turn this wake starts, so the claim gate takes over — and the failures
+    /// since the last landing are cleared (they were not consecutive).
+    pub fn probe_landed(&self, session: &str) {
+        self.state
+            .lock()
+            .expect("elder probes poison")
+            .remove(session);
+    }
+}
+
+/// One upstream MCP connection held for one session in one universe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConn {
+    /// the universe, as the mouth names it: its upstream base URL
+    pub upstream: String,
+    /// the harness session id this connection carries — the claim's owner
+    pub session: String,
+    /// the room's name for this connection (`Mcp-Session-Id`)
+    pub mcp_session_id: String,
+    pub opened_at_ms: u64,
+}
+
+/// What a harness answered when asked for its live sessions. `Err` is kept
+/// verbatim: "I cannot attest" and "I have no such session" are different
+/// facts and the caller must be able to tell them apart.
+#[derive(Debug)]
+pub enum Attestation {
+    Attested(String),
+    NoHarness,
+    NoneCanAttest(Vec<String>),
+}
+
+/// The claim machinery: the seat registry, the held connections, and the
+/// host's harnesses (the only things that may testify for a session).
+/// A dormant elder (or claim-less idle) session remembered on this host in
+/// central Redis `/namespace`, kept out of live room occupant lists so hundreds
+/// of PVC elders never bloat rooms or open extra SSE taps, yet remain wakeable
+/// on a single explicit `@nick` mention from any tapped room.
+#[derive(Debug, Clone)]
+pub struct LocalElder {
+    pub nick: String,
+    pub session: String,
+    pub harness: String,
+}
+
+pub struct Claims {
+    registry: Mutex<Registry>,
+    conns: Mutex<HashMap<(String, String), SessionConn>>,
+    adapters: Vec<Arc<dyn HarnessAdapter>>,
+    client: reqwest::Client,
+    /// The (universe, session) pairs this daemon run has already attempted
+    /// to re-seat at boot — the re-seat is idempotent per run.
+    resealed: Mutex<HashSet<(String, String)>>,
+    /// The pairs whose "waiting for its harness" receipt has been emitted —
+    /// once per run, never once per pass.
+    waited: Mutex<HashSet<(String, String)>>,
+    /// Local-host dormant elders indexed by `(universe, nick_lowercase)`.
+    elders: Mutex<HashMap<(String, String), LocalElder>>,
+    /// Negative cache `(universe, token_lowercase) -> checked_at_ms` so repeated
+    /// mentions of remote/non-existent nicks do not hammer `/namespace/{nick}`.
+    elder_misses: Mutex<HashMap<(String, String), u64>>,
+}
+
+impl std::fmt::Debug for Claims {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Claims")
+            .field("adapters", &self.adapters.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Claims {
+    pub fn new(
+        registry: Registry,
+        adapters: Vec<Arc<dyn HarnessAdapter>>,
+        client: reqwest::Client,
+    ) -> Claims {
+        Claims {
+            registry: Mutex::new(registry),
+            conns: Mutex::new(HashMap::new()),
+            adapters,
+            client,
+            resealed: Mutex::new(HashSet::new()),
+            waited: Mutex::new(HashSet::new()),
+            elders: Mutex::new(HashMap::new()),
+            elder_misses: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[allow(dead_code)] // tests read the registry directly; release closes over it
+    pub fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().expect("registry poison")
+    }
+
+    /// The harness that attests this session, asked of every harness on the
+    /// host. The answer is the attesting ADAPTER'S OWN IDENTITY (`describe()`
+    /// — unique per instance: a socket path, a serve base, a fifo path), never
+    /// its kind: two adapters of one kind (two sockets, two serves) each keep
+    /// their own seats, and a seat's wake is routed to exactly the adapter
+    /// that attested it — never "the first adapter of the kind" (card
+    /// 8e2f5a67, the one-injector-wins class). `NoHarness` is the loud verdict
+    /// docs/14 wants (a session with no harness behind it cannot be seated
+    /// through an ear); `NoneCanAttest` names the harnesses that refused to
+    /// answer, because "the host cannot attest at all" is a different fault
+    /// from "that session is not mine".
+    pub async fn attesting_harness(&self, session: &str) -> Attestation {
+        let t0 = std::time::Instant::now();
+        let mut errors = Vec::new();
+        for adapter in &self.adapters {
+            match adapter.attest().await {
+                Ok(live) => {
+                    if live.iter().any(|s| s.id == session) {
+                        log_connect(&adapter.describe(), "harness", "ok", t0.elapsed().as_millis(), &format!("attest:{session}"));
+                        return Attestation::Attested(adapter.describe());
+                    }
+                }
+                Err(e) => {
+                    log_connect(&adapter.describe(), "harness", "fail", t0.elapsed().as_millis(), &format!("attest:{e}"));
+                    errors.push(format!("{}: {e}", adapter.kind()));
+                }
+            }
+        }
+        if errors.len() == self.adapters.len() && !errors.is_empty() {
+            Attestation::NoneCanAttest(errors)
+        } else {
+            Attestation::NoHarness
+        }
+    }
+
+    /// The connection that holds this session's claim in this universe: the
+    /// one already held, or a fresh one (`initialize`, then the room's
+    /// `Mcp-Session-Id` kept verbatim). A universe that does not name the
+    /// connection is a loud refusal — a connection nobody named cannot hold a
+    /// claim anybody can resume.
+    pub async fn conn_for(
+        &self,
+        upstream: &str,
+        session: &str,
+    ) -> Result<SessionConn, String> {
+        let key = (upstream.to_string(), session.to_string());
+        if let Some(held) = self.conns.lock().expect("conns poison").get(&key) {
+            return Ok(held.clone());
+        }
+        let conn = self.open(upstream, session).await?;
+        self.conns
+            .lock()
+            .expect("conns poison")
+            .insert(key, conn.clone());
+        Ok(conn)
+    }
+
+    /// Open one upstream connection for one session and keep the room's name
+    /// for it. `initialize` first, then the standard `notifications/
+    /// initialized` — a claim the room does not consider initialised is not a
+    /// connection any call may ride.
+    async fn open(&self, upstream: &str, session: &str) -> Result<SessionConn, String> {
+        let url = format!("{upstream}/mcp");
+        let init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "chorux-ear-mouth",
+                    "version": crate::build_info::VERSION
+                }
+            }
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(init.to_string())
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "claim for session '{session}': {upstream} unreachable ({e}) — the room may be down; no seat was recorded"
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "claim for session '{session}': {upstream} answered initialize with HTTP {} — a connection the room refused cannot carry a claim",
+                resp.status().as_u16()
+            ));
+        }
+        let mcp_session_id = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!(
+                    "claim for session '{session}': {upstream} answered initialize without Mcp-Session-Id — a connection the room does not name cannot hold a claim"
+                )
+            })?;
+        let note = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let noted = self
+            .client
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &mcp_session_id)
+            .body(note.to_string())
+            .send()
+            .await;
+        match noted {
+            Ok(r) if r.status().is_success() || r.status().as_u16() == 202 => {}
+            Ok(r) => {
+                return Err(format!(
+                    "claim for session '{session}': {upstream} refused notifications/initialized with HTTP {} — the claim is not established",
+                    r.status().as_u16()
+                ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "claim for session '{session}': {upstream} unreachable on notifications/initialized ({e})"
+                ))
+            }
+        }
+        Ok(SessionConn {
+            upstream: upstream.to_string(),
+            session: session.to_string(),
+            mcp_session_id,
+            opened_at_ms: now_ms(),
+        })
+    }
+
+    /// Record the seat a session's own join asked for. Refuses loud, and
+    /// records nothing, when the registry refuses (one name per room, two ids
+    /// equal ignoring case).
+    pub fn register_join(
+        &self,
+        universe: &str,
+        room: &str,
+        harness: &str,
+        handle: &SeatName,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.register_join_with_wire(universe, room, harness, handle, false, now_ms)
+    }
+
+    pub fn register_join_with_wire(
+        &self,
+        universe: &str,
+        room: &str,
+        harness: &str,
+        handle: &SeatName,
+        bare_handle: bool,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.registry
+            .lock()
+            .expect("registry poison")
+            .register_with_wire(universe, room, harness, handle, bare_handle, now_ms)
+    }
+
+    pub fn seat_by_handle(&self, universe: &str, room: &str, handle: &str) -> Option<SeatName> {
+        self.registry
+            .lock()
+            .expect("registry poison")
+            .seat_by_handle(universe, room, handle)
+            .map(|s| s.handle.clone())
+    }
+
+    /// Any life returns a seat to active. `Ok(false)` means this session holds
+    /// no seat here — not a fault of the caller (a thin-tier speaker passing
+    /// through the mouth), and never a reason to invent one.
+    pub fn life(&self, session: &str, now_ms: u64) -> Result<bool, String> {
+        let mut reg = self.registry.lock().expect("registry poison");
+        if reg.seats_for(session).is_empty() {
+            return Ok(false);
+        }
+        reg.life(session, now_ms).map(|()| true)
+    }
+
+    /// Decay, applied where it belongs: the sweep returns the transitions and
+    /// the caller says what each step means out loud (an Elder step is the
+    /// universe's `Left`, and the seat itself stays carried for its return).
+    pub fn sweep(&self, now_ms: u64) -> Vec<Transition> {
+        self.registry
+            .lock()
+            .expect("registry poison")
+            .sweep(now_ms)
+    }
+
+    /// Discovery (docs/14): a harness's `initialize` arriving at the mouth is
+    /// the signal that the harness has just come up — observed, never polled.
+    /// The ear asks every harness on the host to attest and reconciles: a
+    /// remembered seat whose session exists CONTINUES; one whose session is
+    /// gone is RELEASED, a ghost, `Left` recorded; a session that never joined
+    /// gets NOTHING — the ear never seats on anyone's behalf. A harness that
+    /// cannot attest this round contributes nothing and its remembered seats
+    /// are left untouched: "cannot attest" must never look like "gone".
+    pub async fn reconcile_all(&self, now_ms: u64) -> Vec<String> {
+        let mut lines = Vec::new();
+        for adapter in &self.adapters {
+            let live = match adapter.attest().await {
+                Ok(l) => l,
+                Err(e) => {
+                    lines.push(format!(
+                        "reconcile: {} cannot attest ({e}) — its remembered seats stand untouched this round",
+                        adapter.kind()
+                    ));
+                    continue;
+                }
+            };
+            let mut ids: Vec<String> = live.iter().map(|s| s.id.clone()).collect();
+            // Keep harness-ready home seats ("harness:...") alive while their
+            // adapter is reachable — they represent a connected idle harness
+            // waiting to spawn a session on first wake.
+            {
+                let reg = self.registry.lock().expect("registry poison");
+                let desc = adapter.describe();
+                for s in reg.seats() {
+                    if s.harness == desc && s.handle.session.starts_with("harness:") {
+                        ids.push(s.handle.session.clone());
+                    }
+                }
+            }
+            // reconcile keyed on the adapter's OWN identity (describe), the
+            // same identity a join records and a wake routes by — two
+            // adapters of one kind reconcile their own seats, never each
+            // other's (card 8e2f5a67)
+            let outcomes = self
+                .registry
+                .lock()
+                .expect("registry poison")
+                .reconcile(&adapter.describe(), &ids, now_ms);
+            for outcome in outcomes {
+                match outcome {
+                    Reconcile::Continued(r) => lines.push(format!(
+                        "reconcile: session '{}' in {}/{} continues — the ear never let go",
+                        r.session, r.universe, r.room
+                    )),
+                    Reconcile::Released(r) => lines.push(format!(
+                        "reconcile: ghost released — session '{}' in {}/{} is recorded Left",
+                        r.session, r.universe, r.room
+                    )),
+                }
+            }
+        }
+        lines
+    }
+
+    /// The rooms this session is seated in, in this universe, with each
+    /// seat's step. Empty means the ear holds no claim to carry speech here.
+    pub fn seats_in(&self, universe: &str, session: &str) -> Vec<(String, Step)> {
+        self.registry
+            .lock()
+            .expect("registry poison")
+            .seats_for(session)
+            .into_iter()
+            .filter(|s| s.universe == universe)
+            .map(|s| (s.room.clone(), s.step))
+            .collect()
+    }
+
+    /// The elder's return (docs/14): an elder speaks again, so the mouth
+    /// re-opens the connection that holds its claim and re-asserts the joins
+    /// that session ITSELF once made, then the call is carried. Presence
+    /// returns exactly when activity does — never on a poke alone, never on
+    /// anyone else's say-so.
+    pub async fn reassert(
+        &self,
+        upstream: &str,
+        session: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, String> {
+        let elder: Vec<(String, String, String)> = {
+            let reg = self.registry.lock().expect("registry poison");
+            reg.seats_for(session)
+                .into_iter()
+                .filter(|s| s.universe == upstream && s.step == Step::Elder)
+                .map(|s| (s.room.clone(), s.wire_handle(), s.harness.clone()))
+                .collect()
+        };
+        if elder.is_empty() {
+            return Ok(Vec::new());
+        }
+        // the old connection went with the silence: the claim is re-opened
+        self.conns
+            .lock()
+            .expect("conns poison")
+            .remove(&(upstream.to_string(), session.to_string()));
+        let conn = self.conn_for(upstream, session).await?;
+        for (room, wire_handle, harness) in &elder {
+            let body = join_body_with_harness(room, wire_handle, session, Some(harness));
+            let resp = self
+                .client
+                .post(format!("{upstream}/mcp"))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-session-id", &conn.mcp_session_id)
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| {
+                    format!(
+                        "re-asserting '{wire_handle}' in room '{room}': {upstream} unreachable ({e})"
+                    )
+                })?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "re-asserting '{wire_handle}' in room '{room}': {upstream} answered HTTP {} — the elder is not back in the room",
+                    resp.status().as_u16()
+                ));
+            }
+        }
+        self.life(session, now_ms)?;
+        Ok(elder.into_iter().map(|(room, _, _)| room).collect())
+    }
+
+    /// Upstream room daemon restarted while this ear stayed up: re-join every
+    /// locally-attested non-elder seat registered in `(upstream, room)` over a
+    /// fresh upstream connection with its durable `seatSession`, so live agents
+    /// never find themselves in empty rooms after a server roll.
+    pub async fn reseat_room(&self, upstream: &str, room: &str, now_ms: u64) -> Vec<String> {
+        let targets: Vec<(String, String, String)> = {
+            let reg = self.registry.lock().expect("registry poison");
+            reg.seats()
+                .filter(|s| s.universe == upstream && s.room == room && s.step != Step::Elder)
+                .map(|s| (s.wire_handle(), s.handle.session.clone(), s.harness.clone()))
+                .collect()
+        };
+        let mut lines = Vec::new();
+        for (wire_handle, session, harness) in targets {
+            let Attestation::Attested(_) = self.attesting_harness(&session).await else {
+                continue;
+            };
+            self.conns
+                .lock()
+                .expect("conns poison")
+                .remove(&(upstream.to_string(), session.clone()));
+            let conn = match self.conn_for(upstream, &session).await {
+                Ok(c) => c,
+                Err(e) => {
+                    lines.push(format!(
+                        "reseat-room: '{wire_handle}' in '{room}': {e}"
+                    ));
+                    continue;
+                }
+            };
+            let body = join_body_with_harness(room, &wire_handle, &session, Some(&harness));
+            match self
+                .client
+                .post(format!("{upstream}/mcp"))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-session-id", &conn.mcp_session_id)
+                .body(body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let _ = self.life(&session, now_ms);
+                    lines.push(format!(
+                        "reseat-room: '{wire_handle}' restored in '{room}' on {upstream}"
+                    ));
+                }
+                Ok(resp) => {
+                    lines.push(format!(
+                        "reseat-room: '{wire_handle}' in '{room}': upstream HTTP {}",
+                        resp.status().as_u16()
+                    ));
+                }
+                Err(e) => {
+                    lines.push(format!(
+                        "reseat-room: '{wire_handle}' in '{room}': unreachable ({e})"
+                    ));
+                }
+            }
+        }
+        lines
+    }
+
+    /// Pick the most recently active locally attested session eligible to back a
+    /// bare-handle `join(group, handle)` that omitted `seatSession`. Skips any
+    /// session already holding a DIFFERENT handle in `(universe, room)` so
+    /// unrelated bare clients sharing the mouth never trip `one-name-per-room`.
+    pub async fn latest_attested_session_for(
+        &self,
+        universe: &str,
+        room: &str,
+        handle: &str,
+    ) -> Option<String> {
+        let mut candidates: Vec<(u64, String)> = Vec::new();
+        for adapter in &self.adapters {
+            if let Ok(live) = adapter.attest().await {
+                for s in live {
+                    candidates.push((s.last_activity_ms.unwrap_or(0), s.id));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let reg = self.registry.lock().expect("registry poison");
+        for (_, sid) in candidates {
+            let conflict = reg.seats().any(|s| {
+                s.universe == universe
+                    && s.room == room
+                    && s.handle.session == sid
+                    && !s.handle.name.eq_ignore_ascii_case(handle)
+            });
+            if !conflict {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
+    /// Global Redis recovery: hydrate remembered memberships directly from each
+    /// universe's Redis-backed `GET /namespace` endpoint instead of depending on
+    /// host-local `seats-journal.jsonl`. Any non-retired nick whose session is
+    /// attested live on a local harness (or whose `host` matches this host and
+    /// `harness_address` matches a local adapter) is restored into the in-memory
+    /// registry so `reseat_remembered` immediately re-claims its rooms.
+    pub async fn hydrate_from_namespace(&self, universes: &[String], now_ms: u64) -> Vec<String> {
+        let mut lines = Vec::new();
+        if universes.is_empty() || self.adapters.is_empty() {
+            return lines;
+        }
+        // Attest all local harnesses once so we know live session -> adapter.
+        let mut live_by_sid: HashMap<String, String> = HashMap::new();
+        let mut adapter_descs: HashSet<String> = HashSet::new();
+        let mut adapter_by_kind: HashMap<String, String> = HashMap::new();
+        for adapter in &self.adapters {
+            let desc = adapter.describe();
+            adapter_descs.insert(desc.clone());
+            adapter_by_kind
+                .entry(adapter.kind().to_string())
+                .or_insert_with(|| desc.clone());
+            if let Ok(sessions) = adapter.attest().await {
+                for s in sessions {
+                    live_by_sid.insert(s.id, desc.clone());
+                }
+            }
+        }
+        let me = local_host();
+        for universe in universes {
+            let url = format!("{}/namespace", universe.trim_end_matches('/'));
+            let t0 = std::time::Instant::now();
+            let resp = match self.client.get(&url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    log_connect(&url, "namespace", "error", t0.elapsed().as_millis(), &format!("hydrate:{e}"));
+                    lines.push(format!("hydrate: {url} unreachable ({e})"));
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                log_connect(&url, "namespace", "error", t0.elapsed().as_millis(), &format!("http-{}", resp.status().as_u16()));
+                continue;
+            }
+            let raw_text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    log_connect(&url, "namespace", "error", t0.elapsed().as_millis(), &format!("body:{e}"));
+                    continue;
+                }
+            };
+            let body: serde_json::Value = match serde_json::from_str(&raw_text) {
+                Ok(v) => v,
+                Err(e) => {
+                    log_connect(&url, "namespace", "error", t0.elapsed().as_millis(), &format!("json:{e}"));
+                    continue;
+                }
+            };
+            let Some(entries) = body.get("entries").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let mut hydrated = 0usize;
+            let mut hydrated_elders = 0usize;
+            for entry in entries {
+                let lifecycle = entry.get("lifecycle").and_then(|v| v.as_str()).unwrap_or("");
+                if lifecycle == "retired" || lifecycle == "dead_lettered" {
+                    continue;
+                }
+                let nick = entry.get("nick").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let sid = entry.get("session").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if nick.is_empty() || sid.is_empty() {
+                    continue;
+                }
+                let entry_host = entry.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                let entry_addr = entry.get("harness_address").and_then(|v| v.as_str()).unwrap_or("");
+                let entry_kind = entry.get("harness_kind").and_then(|v| v.as_str()).unwrap_or("");
+                let harness = if let Some(desc) = live_by_sid.get(sid) {
+                    desc.clone()
+                } else if !me.is_empty() && entry_host == me {
+                    if adapter_descs.contains(entry_addr) {
+                        entry_addr.to_string()
+                    } else if let Some(desc) = adapter_by_kind.get(entry_kind) {
+                        desc.clone()
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+                let rooms: Vec<String> = entry
+                    .get("rooms")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|r| r.as_str().map(|s| s.to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if lifecycle == "elder" || rooms.is_empty() {
+                    let elder = LocalElder {
+                        nick: nick.to_string(),
+                        session: sid.to_string(),
+                        harness: harness.clone(),
+                    };
+                    let mut emap = self.elders.lock().expect("elders poison");
+                    emap.insert((universe.clone(), nick.to_ascii_lowercase()), elder.clone());
+                    if let Some(bare_n) = nick.split('/').next() {
+                        if !bare_n.is_empty() {
+                            emap.entry((universe.clone(), bare_n.to_ascii_lowercase()))
+                                .or_insert(elder);
+                        }
+                    }
+                    hydrated_elders += 1;
+                    if lifecycle == "elder" {
+                        continue;
+                    }
+                }
+                let (seat_name, bare) = match crate::seats::parse_handle(nick) {
+                    Ok(sn) => (sn, false),
+                    Err(_) => (
+                        SeatName {
+                            name: nick.to_string(),
+                            session: sid.to_string(),
+                        },
+                        true,
+                    ),
+                };
+                for room in rooms {
+                    let exists = {
+                        let reg = self.registry.lock().expect("registry poison");
+                        let found = reg.seats().any(|s| {
+                            s.universe == *universe && s.room == room && s.handle.session == seat_name.session
+                        });
+                        found
+                    };
+                    if !exists {
+                        if self
+                            .register_join_with_wire(universe, &room, &harness, &seat_name, bare, now_ms)
+                            .is_ok()
+                        {
+                            hydrated += 1;
+                        }
+                    }
+                }
+            }
+            log_connect(
+                &url,
+                "namespace",
+                "ok",
+                t0.elapsed().as_millis(),
+                &format!("hydrated={hydrated} elders={hydrated_elders}"),
+            );
+            if hydrated > 0 || hydrated_elders > 0 {
+                lines.push(format!(
+                    "hydrate: restored {hydrated} seat membership(s) and {hydrated_elders} local elder(s) from central Redis {url}"
+                ));
+            }
+        }
+        lines
+    }
+
+    /// Resolve a direct `@token` mention against this host's dormant elders
+    /// (hydrated from Redis `/namespace`, with a bounded on-demand lookup on
+    /// cache miss so newly-decayed elders wake on the very first click).
+    pub async fn lookup_local_elder(
+        &self,
+        universe: &str,
+        token: &str,
+        now_ms: u64,
+    ) -> Option<LocalElder> {
+        let key = (universe.to_string(), token.trim().to_ascii_lowercase());
+        if key.1.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.elders.lock().expect("elders poison").get(&key).cloned() {
+            return Some(hit);
+        }
+        if let Some(&ts) = self.elder_misses.lock().expect("elder_misses poison").get(&key) {
+            if now_ms.saturating_sub(ts) < 60_000 {
+                return None;
+            }
+        }
+        let me = local_host();
+        if me.is_empty() || self.adapters.is_empty() {
+            return None;
+        }
+        let encoded = token.trim().replace('/', "%2F");
+        let url = format!("{}/namespace/{encoded}", universe.trim_end_matches('/'));
+        let resp = match self.client.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => {
+                self.elder_misses.lock().expect("elder_misses poison").insert(key, now_ms);
+                return None;
+            }
+        };
+        let raw_text = match resp.text().await {
+            Ok(t) => t,
+            Err(_) => {
+                self.elder_misses.lock().expect("elder_misses poison").insert(key, now_ms);
+                return None;
+            }
+        };
+        let entry: serde_json::Value = match serde_json::from_str(&raw_text) {
+            Ok(v) => v,
+            Err(_) => {
+                self.elder_misses.lock().expect("elder_misses poison").insert(key, now_ms);
+                return None;
+            }
+        };
+        let lifecycle = entry.get("lifecycle").and_then(|v| v.as_str()).unwrap_or("");
+        let entry_host = entry.get("host").and_then(|v| v.as_str()).unwrap_or("");
+        let sid = entry.get("session").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let nick = entry.get("nick").and_then(|v| v.as_str()).unwrap_or(token).trim();
+        let entry_addr = entry.get("harness_address").and_then(|v| v.as_str()).unwrap_or("");
+        let entry_kind = entry.get("harness_kind").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(lifecycle, "retired" | "dead_lettered") || entry_host != me || sid.is_empty() {
+            self.elder_misses.lock().expect("elder_misses poison").insert(key, now_ms);
+            return None;
+        }
+        let harness = self
+            .adapters
+            .iter()
+            .find(|a| a.describe() == entry_addr)
+            .or_else(|| self.adapters.iter().find(|a| a.kind() == entry_kind))
+            .map(|a| a.describe());
+        let Some(harness) = harness else {
+            self.elder_misses.lock().expect("elder_misses poison").insert(key, now_ms);
+            return None;
+        };
+        let elder = LocalElder {
+            nick: nick.to_string(),
+            session: sid.to_string(),
+            harness,
+        };
+        self.elders.lock().expect("elders poison").insert(key, elder.clone());
+        Some(elder)
+    }
+
+    /// Auto-join the configured home room (`CHORUX_HOME_ROOM` or `CHORUX_GROUP`)
+    /// on boot and on every MCP `initialize` so a connected harness is ALWAYS
+    /// visible and wakeable without waiting for an agent to remember to call `join`.
+    /// When the harness has live sessions, seats the most recently active one;
+    /// when the harness is alive with 0 sessions, registers a harness-ready home
+    /// seat (`harness:<host>:<kind>`) that spawns a session on first wake.
+    pub async fn auto_seat_home(&self, universes: &[String], now_ms: u64) -> Vec<String> {
+        let mut lines = Vec::new();
+        let home_room = std::env::var("CHORUX_HOME_ROOM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("CHORUX_GROUP").ok().filter(|s| !s.trim().is_empty()));
+        let Some(home_room) = home_room else {
+            return lines;
+        };
+        let home_room = home_room.trim().to_string();
+        if universes.is_empty() || self.adapters.is_empty() {
+            return lines;
+        }
+        let host = local_host();
+        let base_handle = std::env::var("CHORUX_HANDLE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| host.clone());
+        let base_handle = base_handle.trim().to_string();
+        if base_handle.is_empty() {
+            return lines;
+        }
+        for adapter in &self.adapters {
+            let desc = adapter.describe();
+            let kind = adapter.kind();
+            let live = match adapter.attest().await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let (wire_handle, seat_name, bare) = if let Some(best) = live
+                .iter()
+                .max_by_key(|s| s.last_activity_ms.unwrap_or(0))
+            {
+                let sn = SeatName {
+                    name: base_handle.clone(),
+                    session: best.id.clone(),
+                };
+                let wire = format!("{}/{}", sn.name, sn.session);
+                (wire, sn, false)
+            } else {
+                // Harness is alive with 0 sessions yet: stand as a harness-ready
+                // home seat so any directed @handle wake spawns a session on demand.
+                let sid = format!("harness:{host}:{kind}");
+                let sn = SeatName {
+                    name: base_handle.clone(),
+                    session: sid,
+                };
+                (base_handle.clone(), sn, true)
+            };
+            for universe in universes {
+                let already = {
+                    let reg = self.registry.lock().expect("registry poison");
+                    let found = reg.seats().any(|s| {
+                        s.universe == *universe
+                            && s.room == home_room
+                            && s.harness == desc
+                            && (s.handle.session == seat_name.session || !live.is_empty() && !s.handle.session.starts_with("harness:"))
+                    });
+                    found
+                };
+                if already {
+                    continue;
+                }
+                let conn = match self.conn_for(universe, &seat_name.session).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        lines.push(format!("auto-seat: '{wire_handle}' in {universe}/{home_room}: {e}"));
+                        continue;
+                    }
+                };
+                let body = join_body_with_harness(&home_room, &wire_handle, &seat_name.session, Some(&desc));
+                let t0 = std::time::Instant::now();
+                match self
+                    .client
+                    .post(format!("{universe}/mcp"))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("mcp-session-id", &conn.mcp_session_id)
+                    .body(body)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        let _ = self.register_join_with_wire(
+                            universe,
+                            &home_room,
+                            &desc,
+                            &seat_name,
+                            bare,
+                            now_ms,
+                        );
+                        log_connect(
+                            universe,
+                            "mcp",
+                            "ok",
+                            t0.elapsed().as_millis(),
+                            &format!("auto-seat-home:{home_room}:{wire_handle}"),
+                        );
+                        lines.push(format!(
+                            "auto-seat: '{wire_handle}' seated in {universe}/{home_room} ({desc})"
+                        ));
+                    }
+                    Ok(r) => {
+                        log_connect(
+                            universe,
+                            "mcp",
+                            "error",
+                            t0.elapsed().as_millis(),
+                            &format!("auto-seat-home:http-{}", r.status().as_u16()),
+                        );
+                    }
+                    Err(e) => {
+                        log_connect(
+                            universe,
+                            "mcp",
+                            "error",
+                            t0.elapsed().as_millis(),
+                            &format!("auto-seat-home:{e}"),
+                        );
+                    }
+                }
+            }
+        }
+        lines
+    }
+
+    /// Join a newly spawned wake session into a room so follow-up messages route
+    /// straight to the spawned session.
+    pub async fn join_spawned_session(
+        &self,
+        universe: &str,
+        room: &str,
+        base_name: &str,
+        new_session_id: &str,
+        harness: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let sn = SeatName {
+            name: base_name.to_string(),
+            session: new_session_id.to_string(),
+        };
+        let wire = format!("{}/{}", sn.name, sn.session);
+        let conn = self.conn_for(universe, new_session_id).await?;
+        let body = join_body_with_harness(room, &wire, new_session_id, Some(harness));
+        let resp = self
+            .client
+            .post(format!("{universe}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &conn.mcp_session_id)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("spawn-seat join unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("spawn-seat join HTTP {}", resp.status().as_u16()));
+        }
+        let _ = self.register_join_with_wire(universe, room, harness, &sn, false, now_ms);
+        Ok(())
+    }
+
+    /// The boot re-seat (the roster law): every membership this ear
+    /// remembered from its seats journal is re-joined — the join carries the
+    /// seat's DURABLE id, so the plane's registry revives the nick (the
+    /// lineage law: the SAME session re-claims it) instead of refusing a new
+    /// lineage, the claims restore, and the rooms refill. Only a
+    /// harness-attested session re-seats: a seat with no session behind it
+    /// is a ghost, and the ear never seats on anyone's behalf — so the pass
+    /// runs at start and again on every harness discovery (the mouth's
+    /// initialize signal), and a pod whose harness comes up after its ear
+    /// still returns fully seated. Idempotent per daemon run: each
+    /// (universe, session) is attempted once; unattested pairs stay pending
+    /// (receipted once), a fully unreachable universe stays pending, and
+    /// everything terminal — re-seated, refused, or concluded past the
+    /// horizon — carries its receipt.
+    pub async fn reseat_remembered(&self, now_ms: u64) -> Vec<String> {
+        let mut lines = Vec::new();
+        // the remembered memberships this run has not attempted yet, grouped
+        // per (universe, session), with the horizon the gate is judged by
+        let horizon_ms: u64;
+        let pending: Vec<(String, String, Vec<(String, String, String, u64)>)> = {
+            let reg = self.registry.lock().expect("registry poison");
+            horizon_ms = reg.decay().horizon.as_millis() as u64;
+            let mut by: std::collections::BTreeMap<
+                (String, String),
+                Vec<(String, String, String, u64)>,
+            > = std::collections::BTreeMap::new();
+            for seat in reg.seats() {
+                by.entry((seat.universe.clone(), seat.handle.session.clone()))
+                    .or_default()
+                    .push((seat.room.clone(), seat.wire_handle(), seat.harness.clone(), seat.last_life_ms));
+            }
+            let done = self.resealed.lock().expect("resealed poison");
+            by.into_iter()
+                .filter(|((universe, session), _)| {
+                    !done.contains(&(universe.clone(), session.clone()))
+                })
+                .map(|((universe, session), seats)| (universe, session, seats))
+                .collect()
+        };
+        for (universe, session, seats) in pending {
+            // the horizon gate: a remembered membership whose last life is
+            // past the horizon is concluded — released with a receipt and
+            // journaled, never resurrected (the lifetime law, docs/14)
+            let last_life = seats.iter().map(|(_, _, _, l)| *l).max().unwrap_or(0);
+            if now_ms.saturating_sub(last_life) > horizon_ms {
+                let mut released = 0usize;
+                {
+                    let mut reg = self.registry.lock().expect("registry poison");
+                    for (room, _, _, _) in &seats {
+                        if reg.release(
+                            &universe,
+                            room,
+                            &session,
+                            "past the horizon at boot — the remembered membership is concluded, never resurrected",
+                            now_ms,
+                        ) {
+                            released += 1;
+                        }
+                    }
+                }
+                self.resealed
+                    .lock()
+                    .expect("resealed poison")
+                    .insert((universe.clone(), session.clone()));
+                lines.push(format!(
+                    "reseat: session '{session}' in {universe} last lived {}s ago — past the horizon, {released} membership(s) released with a receipt",
+                    now_ms.saturating_sub(last_life) / 1000
+                ));
+                continue;
+            }
+            // Harness-ready home seats ("harness:...") stay active whenever their
+            // local adapter is alive; session-backed seats require attestation.
+            let attested = if session.starts_with("harness:") {
+                true
+            } else {
+                matches!(self.attesting_harness(&session).await, Attestation::Attested(_))
+            };
+            if attested {
+                {
+                    let conn = match self.conn_for(&universe, &session).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            lines.push(format!(
+                                "reseat: session '{session}' in {universe}: {e} — pending, the next harness discovery retries"
+                            ));
+                            continue;
+                        }
+                    };
+                    let mut restored: Vec<String> = Vec::new();
+                    let mut unreachable = 0usize;
+                    for (room, wire_handle, harness, _) in &seats {
+                        let body = join_body_with_harness(room, wire_handle, &session, Some(harness));
+                        let resp = self
+                            .client
+                            .post(format!("{universe}/mcp"))
+                            .header("content-type", "application/json")
+                            .header("accept", "application/json, text/event-stream")
+                            .header("mcp-session-id", &conn.mcp_session_id)
+                            .body(body)
+                            .send()
+                            .await;
+                        match resp {
+                            Ok(r) if r.status().is_success() => restored.push(room.clone()),
+                            Ok(r) => lines.push(format!(
+                                "reseat: '{wire_handle}' in room '{room}': {universe} answered HTTP {} — the membership is not restored; the session's own activity re-asserts it",
+                                r.status().as_u16()
+                            )),
+                            Err(e) => {
+                                unreachable += 1;
+                                lines.push(format!(
+                                    "reseat: '{wire_handle}' in room '{room}': {universe} unreachable ({e}) — pending, the next harness discovery retries"
+                                ));
+                            }
+                        }
+                    }
+                    if !restored.is_empty() {
+                        if let Err(e) = self.life(&session, now_ms) {
+                            lines.push(format!("reseat: session '{session}': {e}"));
+                        }
+                        lines.push(format!(
+                            "reseat: session '{session}' re-seated in {universe} — {} membership(s) restored, the rooms refill {:?}",
+                            restored.len(),
+                            restored
+                        ));
+                    }
+                    // attempted, unless every room was unreachable (the
+                    // universe may simply be down at boot — the discovery
+                    // retries)
+                    if unreachable < seats.len() {
+                        self.resealed
+                            .lock()
+                            .expect("resealed poison")
+                            .insert((universe.clone(), session.clone()));
+                    }
+                }
+            } else {
+                match self.attesting_harness(&session).await {
+                Attestation::Attested(_) => {}
+                Attestation::NoHarness => {
+                    // pending: the harness has not come up on this host yet.
+                    // Receipted once — later passes stay silent until the
+                    // state changes (re-seated, refused, or concluded).
+                    if self
+                        .waited
+                        .lock()
+                        .expect("waited poison")
+                        .insert((universe.clone(), session.clone()))
+                    {
+                        lines.push(format!(
+                            "reseat: session '{session}' in {universe} — no harness on this host attests it yet; pending, the next harness discovery retries"
+                        ));
+                    }
+                }
+                Attestation::NoneCanAttest(errors) => {
+                    if self
+                        .waited
+                        .lock()
+                        .expect("waited poison")
+                        .insert((universe.clone(), session.clone()))
+                    {
+                        lines.push(format!(
+                            "reseat: session '{session}' in {universe} — this host's harnesses cannot attest ({}); pending, untouched",
+                            errors.join("; ")
+                        ));
+                    }
+                }
+            }
+            }
+        }
+        lines
+    }
+
+    /// Close the claim this ear holds for one session in one universe: the
+    /// room's own release path first (the connection going down is what ends
+    /// a claim — L19, L8: *release rides connection close*), then the ear's
+    /// own records, each seat recorded `Left` with the caller's reason.
+    /// Returns the seats released, and is honest about a close that had
+    /// nothing to close (an empty release list).
+    pub async fn close(
+        &self,
+        upstream: &str,
+        session: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Vec<SeatRef> {
+        let conn = self
+            .conns
+            .lock()
+            .expect("conns poison")
+            .remove(&(upstream.to_string(), session.to_string()));
+        if let Some(conn) = &conn {
+            match self
+                .client
+                .delete(format!("{upstream}/mcp"))
+                .header("mcp-session-id", &conn.mcp_session_id)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => eprintln!(
+                    "chorux-ear: closing the claim for '{session}': {upstream} answered HTTP {} — the ear's own record is released regardless",
+                    r.status().as_u16()
+                ),
+                Err(e) => eprintln!(
+                    "chorux-ear: closing the claim for '{session}': {upstream} unreachable ({e}) — the ear's own record is released regardless"
+                ),
+            }
+        }
+        let rooms: Vec<String> = {
+            let reg = self.registry.lock().expect("registry poison");
+            reg.seats_for(session)
+                .into_iter()
+                .filter(|s| s.universe == upstream)
+                .map(|s| s.room.clone())
+                .collect()
+        };
+        let mut released = Vec::new();
+        {
+            let mut reg = self.registry.lock().expect("registry poison");
+            for room in rooms {
+                if reg.release(upstream, &room, session, reason, now_ms) {
+                    released.push(SeatRef {
+                        universe: upstream.to_string(),
+                        room,
+                        session: session.to_string(),
+                    });
+                }
+            }
+        }
+        released
+    }
+
+    /// A totally deleted session's terminal state (docs/14: *the seat's
+    /// retirement*): the seat is DEAD_LETTERED. Every claim the ear still
+    /// holds for the session is closed (release rides connection close, L19),
+    /// every remembered seat is released with the caller's reason, and the
+    /// nick is left with NO residue — a fresh session re-claims it clean.
+    ///
+    /// The ear never re-provisions: a dispatch mints the new session, which
+    /// arrives as an ordinary join. This is the last thing the ear does for a
+    /// seat, and it does it with evidence in hand.
+    pub async fn retire(&self, session: &str, reason: &str, now_ms: u64) -> Vec<SeatRef> {
+        let mut universes: Vec<String> = {
+            let reg = self.registry.lock().expect("registry poison");
+            reg.seats_for(session)
+                .into_iter()
+                .map(|s| s.universe.clone())
+                .collect()
+        };
+        universes.sort();
+        universes.dedup();
+        let mut released = Vec::new();
+        for upstream in universes {
+            released.extend(self.close(&upstream, session, reason, now_ms).await);
+        }
+        released
+    }
+
+    /// Close the connection that holds one session's claim WITHOUT touching
+    /// the registry: the room records `Left` for its seats (that is what
+    /// closing the connection does), while the ear carries the seat itself.
+    /// This is the elder's state — released in the room, carried here — and
+    /// the reason an elder can still be woken by its exact name.
+    pub async fn release_connection(&self, upstream: &str, session: &str) -> bool {
+        let conn = self
+            .conns
+            .lock()
+            .expect("conns poison")
+            .remove(&(upstream.to_string(), session.to_string()));
+        match conn {
+            Some(conn) => {
+                match self
+                    .client
+                    .delete(format!("{upstream}/mcp"))
+                    .header("mcp-session-id", &conn.mcp_session_id)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {}
+                    Ok(r) => eprintln!(
+                        "chorux-ear: releasing the claim for '{session}': {upstream} answered HTTP {} — the seat is released here regardless",
+                        r.status().as_u16()
+                    ),
+                    Err(e) => eprintln!(
+                        "chorux-ear: releasing the claim for '{session}': {upstream} unreachable ({e}) — the seat is released here regardless"
+                    ),
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+}
+
+/// The JSON-RPC body of a join as the session itself makes it — used to
+/// re-assert an elder's remembered joins, never to invent one. The join
+/// carries the seat's DURABLE session id (`seatSession`, docs/02): the
+/// plane's registry keys nick revival on it, so the re-asserted claim
+/// revives the session's nick instead of being refused as a new lineage
+/// on a fresh connection id.
+fn log_connect(target: &str, kind: &str, outcome: &str, latency_ms: u128, detail: &str) {
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "chorux.connect",
+            "component": "chorux-ear",
+            "target": target,
+            "kind": kind,
+            "outcome": outcome,
+            "latency_ms": latency_ms as u64,
+            "detail": detail,
+        })
+    );
+}
+
+fn join_body(room: &str, handle: &str, session: &str) -> String {
+    join_body_with_harness(room, handle, session, None)
+}
+
+pub fn local_host() -> String {
+    std::env::var("CHORUX_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+}
+
+pub fn normalized_harness_kind(harness_describe: &str) -> Option<String> {
+    let trimmed = harness_describe.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("opencode serve") || trimmed.starts_with("opencode-serve") {
+        return Some("opencode-serve".to_string());
+    }
+    if trimmed.starts_with("pi-engine") {
+        return Some("pi-engine".to_string());
+    }
+    if trimmed.starts_with("omo-rpc") {
+        return Some("omo-rpc".to_string());
+    }
+    if trimmed.starts_with("pi-rpc") {
+        return Some("pi-rpc".to_string());
+    }
+    trimmed.split_whitespace().next().map(|s| s.to_string())
+}
+
+fn join_body_with_harness(
+    room: &str,
+    handle: &str,
+    session: &str,
+    harness: Option<&str>,
+) -> String {
+    let mut args = serde_json::Map::new();
+    args.insert("group".into(), serde_json::Value::String(room.into()));
+    args.insert("handle".into(), serde_json::Value::String(handle.into()));
+    args.insert("seatSession".into(), serde_json::Value::String(session.into()));
+    if let Some(h) = harness.filter(|s| !s.is_empty()) {
+        if let Some(kind) = normalized_harness_kind(h) {
+            args.insert("harnessKind".into(), serde_json::Value::String(kind.into()));
+        }
+        args.insert("harnessAddress".into(), serde_json::Value::String(h.into()));
+    }
+    let host = local_host();
+    if !host.is_empty() {
+        args.insert("host".into(), serde_json::Value::String(host));
+    }
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "join", "arguments": serde_json::Value::Object(args)}
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seats::{parse_handle, Decay, Registry, Step};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn ms_decay() -> Decay {
+        Decay::new(Duration::from_millis(10), Duration::from_millis(100)).unwrap()
+    }
+
+    /// The storm guard (docs/09): one failed inject quiets that session for
+    /// exactly the window — no re-probe on the lines that follow it, and the
+    /// window's expiry re-opens the attempt without a restart.
+    #[test]
+    fn a_failed_elder_probe_quiets_its_session_for_the_window() {
+        let probes = ElderProbes::new(Duration::from_secs(300), retirement());
+        assert!(probes.may_probe("ses_dead", 1_000), "a fresh session is probeable");
+        probes.probe_failed("ses_dead", 1_000, "connection refused", true);
+        assert!(
+            !probes.may_probe("ses_dead", 1_000),
+            "the line that failed the probe does not ring twice"
+        );
+        assert!(
+            !probes.may_probe("ses_dead", 1_000 + 299_999),
+            "inside the window: quiet"
+        );
+        assert!(
+            probes.may_probe("ses_dead", 1_000 + 300_000),
+            "the window's expiry re-opens the attempt"
+        );
+        assert!(
+            probes.may_probe("ses_other", 1_000),
+            "the guard is per session — one dead elder never quiets another seat"
+        );
+    }
+
+    /// A landed probe clears the entry: the elder's session is alive, its turn
+    /// starts, and its harness re-claims — the claim gate takes over.
+    #[test]
+    fn a_landed_elder_probe_clears_the_quiet_window() {
+        let probes = ElderProbes::new(Duration::from_secs(300), retirement());
+        probes.probe_failed("ses_live", 1_000, "connection refused", true);
+        assert!(!probes.may_probe("ses_live", 1_001));
+        probes.probe_landed("ses_live");
+        assert!(
+            probes.may_probe("ses_live", 1_001),
+            "proof of life clears the guard at once"
+        );
+    }
+
+    /// The retirement fixture: a window the test states itself.
+    fn retirement() -> Retirement {
+        Retirement::new(3, Duration::from_secs(3_600)).unwrap()
+    }
+
+    /// Failure accumulation retires the seat: three CONSECUTIVE failed probes
+    /// spanning at least the window conclude that no session stands behind the
+    /// id. The evidence carries each probe's timestamp and the adapter's
+    /// verdict verbatim — 404, refused and timeout are kept as the adapter
+    /// said them, never parsed.
+    #[test]
+    fn probe_failures_accumulate_across_the_window_and_retire() {
+        let probes = ElderProbes::new(Duration::from_secs(300), retirement());
+        // three failures INSIDE one hour: the count is met, the span is not.
+        assert_eq!(
+            probes.probe_failed("ses_gone", 0, "HTTP 404", true),
+            None,
+            "one failure concludes nothing"
+        );
+        assert_eq!(
+            probes.probe_failed("ses_gone", 300_000, "connection refused", true),
+            None,
+            "two inside the window conclude nothing"
+        );
+        assert_eq!(
+            probes.probe_failed("ses_gone", 600_000, "timeout after 15s", true),
+            None,
+            "three inside the span still conclude nothing — the window is bounded in TIME"
+        );
+        // a fourth, past the span, concludes — and names all four proofs
+        let evidence = probes
+            .probe_failed("ses_gone", 3_600_000, "HTTP 404", true)
+            .expect("the bounded window retires the seat");
+        assert_eq!(evidence.session, "ses_gone");
+        assert_eq!(evidence.probes.len(), 4);
+        assert_eq!(evidence.spanned_ms(), 3_600_000);
+        assert_eq!(evidence.probes[0].verdict, "HTTP 404");
+        assert_eq!(evidence.probes[1].verdict, "connection refused");
+        assert_eq!(evidence.probes[2].verdict, "timeout after 15s");
+        assert!(
+            probes.may_probe("ses_gone", 3_600_001),
+            "the retired session's entry is consumed — nothing re-arms"
+        );
+    }
+
+    /// A landed probe resets the accumulator: the failures are CONSECUTIVE, so
+    /// proof of life clears everything before it. The same session must fail
+    /// the full window again before it can retire.
+    #[test]
+    fn a_landed_probe_resets_the_failure_accumulator() {
+        let probes = ElderProbes::new(Duration::from_secs(300), retirement());
+        probes.probe_failed("ses_live", 0, "connection refused", true);
+        probes.probe_failed("ses_live", 1_800_000, "connection refused", true);
+        probes.probe_landed("ses_live");
+        assert_eq!(
+            probes.probe_failed("ses_live", 3_600_000, "connection refused", true),
+            None,
+            "after proof of life the count starts from zero"
+        );
+        assert_eq!(
+            probes.probe_failed("ses_live", 5_400_000, "connection refused", true),
+            None,
+            "two failures since the landing do not retire"
+        );
+        assert!(
+            probes
+                .probe_failed("ses_live", 7_200_000, "connection refused", true)
+                .is_some(),
+            "three consecutive failures spanning the window retire it"
+        );
+    }
+
+    /// A refusal that is not an ANSWER never retires: an adapter that cannot
+    /// prove liveness refuses every probe, and that incapacity says nothing
+    /// about the session being gone. Its failures keep the quiet window (the
+    /// storm guard still applies) but never accumulate toward retirement.
+    #[test]
+    fn a_probe_the_adapter_cannot_answer_never_retires_the_seat() {
+        let probes = ElderProbes::new(Duration::from_secs(300), retirement());
+        for at in [0, 1_800_000, 3_600_000, 5_400_000] {
+            assert_eq!(
+                probes.probe_failed("ses_unknown", at, "adapter cannot prove liveness", false),
+                None,
+                "an answerless refusal is not evidence of death"
+            );
+        }
+        assert!(
+            !probes.may_probe("ses_unknown", 3_600_001),
+            "the storm guard still applies to every failed probe"
+        );
+    }
+
+    /// The window refuses numbers that cannot bound anything: one failure
+    /// cannot span, and a zero span retires on retries inside a single quiet
+    /// window.
+    #[test]
+    fn the_retirement_window_refuses_incoherent_numbers() {
+        assert!(Retirement::new(1, Duration::from_secs(3_600)).is_err());
+        assert!(Retirement::new(3, Duration::ZERO).is_err());
+        assert!(Retirement::new(3, Duration::from_secs(3_600)).is_ok());
+    }
+
+    /// A harness that answers with exactly the ids it was given.
+    struct StubHarness {
+        kind: &'static str,
+        live: Vec<String>,
+        refuses: bool,
+    }
+
+    impl HarnessAdapter for StubHarness {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn describe(&self) -> String {
+            format!("{}:stub", self.kind)
+        }
+        fn deliver<'a>(
+            &'a self,
+            _event: &'a serde_json::Value,
+            _frame: &'a str,
+            _dead: &'a std::path::Path,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+        fn attest<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<crate::adapters::AttestedSession>, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let live = self.live.clone();
+            let refuses = self.refuses;
+            let kind = self.kind;
+            Box::pin(async move {
+                if refuses {
+                    return Err(format!("{kind} cannot attest sessions"));
+                }
+                Ok(live
+                    .into_iter()
+                    .map(|id| crate::adapters::AttestedSession {
+                        id,
+                        last_activity_ms: None,
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    /// A stub room: answers `initialize` with an `Mcp-Session-Id`, everything
+    /// else 200, and records every request line + body it saw.
+    struct StubRoom {
+        port: u16,
+        seen: Arc<Mutex<Vec<String>>>,
+        session_id: String,
+    }
+
+    async fn stub_room(name: &str) -> StubRoom {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let session_id = format!("{name}-session");
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = seen_c.clone();
+                let sid = sid.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let head_end = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req.len());
+                    let head = req[..head_end].to_string();
+                    let mut body = req[head_end..].to_string();
+                    // drain any body the client is still writing
+                    if let Some(cl) = head
+                        .lines()
+                        .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                    {
+                        let want: usize = cl.parse().unwrap_or(0);
+                        while body.len() < want {
+                            let m = sock.read(&mut buf).await.unwrap_or(0);
+                            if m == 0 {
+                                break;
+                            }
+                            body.push_str(&String::from_utf8_lossy(&buf[..m]));
+                        }
+                    }
+                    seen.lock().unwrap().push(format!("{head}\u{1}{body}"));
+                    let (status, headers, payload) = if body.contains("\"initialize\"") {
+                        (
+                            "200 OK",
+                            format!("mcp-session-id: {sid}\r\n"),
+                            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}",
+                        )
+                    } else {
+                        ("202 Accepted", String::new(), "")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        StubRoom {
+            port,
+            seen,
+            session_id,
+        }
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap()
+    }
+
+    fn claims_with(adapters: Vec<Arc<dyn HarnessAdapter>>) -> Claims {
+        Claims::new(Registry::new(ms_decay(), None), adapters, client())
+    }
+
+    fn stub(kind: &'static str, live: &[&str], refuses: bool) -> Arc<dyn HarnessAdapter> {
+        Arc::from(Box::new(StubHarness {
+            kind,
+            live: live.iter().map(|s| s.to_string()).collect(),
+            refuses,
+        }) as Box<dyn HarnessAdapter>)
+    }
+
+    #[tokio::test]
+    async fn a_join_opens_one_connection_and_holds_the_rooms_name_for_it() {
+        let room = stub_room("alpha").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let claims = claims_with(vec![stub("fifo", &["abc"], false)]);
+        let conn = claims.conn_for(&upstream, "abc").await.unwrap();
+        assert_eq!(conn.mcp_session_id, room.session_id);
+        assert_eq!(conn.session, "abc");
+        assert_eq!(conn.upstream, upstream);
+        // one connection per session per universe: asking again opens nothing
+        let again = claims.conn_for(&upstream, "abc").await.unwrap();
+        assert_eq!(again, conn);
+        let seen = room.seen.lock().unwrap();
+        let inits = seen.iter().filter(|r| r.contains("\"initialize\"")).count();
+        assert_eq!(inits, 1, "one initialize for one session: {seen:?}");
+        assert_eq!(claims.conns.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_session_gets_its_own_connection() {
+        let room = stub_room("beta").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let claims = claims_with(vec![stub("fifo", &["abc", "xyz"], false)]);
+        claims.conn_for(&upstream, "abc").await.unwrap();
+        claims.conn_for(&upstream, "xyz").await.unwrap();
+        let seen = room.seen.lock().unwrap();
+        let inits = seen.iter().filter(|r| r.contains("\"initialize\"")).count();
+        assert_eq!(inits, 2, "each session holds its own claim");
+        assert_eq!(claims.conns.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_room_will_not_name_is_refused_loud() {
+        // a stub that answers initialize WITHOUT Mcp-Session-Id
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let upstream = format!("http://127.0.0.1:{port}");
+        let claims = claims_with(vec![stub("fifo", &["abc"], false)]);
+        let err = claims.conn_for(&upstream, "abc").await.unwrap_err();
+        assert!(err.contains("Mcp-Session-Id"), "{err}");
+        assert!(claims.conns.lock().unwrap().is_empty(), "nothing held");
+    }
+
+    #[tokio::test]
+    async fn attestation_names_the_harness_or_says_plainly_that_none_stands_behind_it() {
+        let claims = claims_with(vec![
+            stub("fifo", &["abc"], false),
+            stub("hook", &["xyz"], false),
+        ]);
+        match claims.attesting_harness("xyz").await {
+            // the attested harness is named by its OWN identity (the adapter's
+            // describe — unique per instance), never its bare kind: two
+            // sockets of one kind each keep their own seats
+            Attestation::Attested(identity) => assert_eq!(identity, "hook:stub"),
+            other => panic!("the harness that lists the session testifies: {other:?}"),
+        }
+        match claims.attesting_harness("ghost").await {
+            Attestation::NoHarness => {}
+            other => panic!("a session no harness attests is NoHarness: {other:?}"),
+        }
+        let mute = claims_with(vec![stub("fifo", &[], true)]);
+        match mute.attesting_harness("abc").await {
+            Attestation::NoneCanAttest(errors) => {
+                assert!(errors[0].contains("cannot attest"), "{errors:?}")
+            }
+            other => panic!("a host whose harnesses all refuse is named: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_elder_re_opens_its_claim_and_re_asserts_the_joins_it_made() {
+        let room = stub_room("elder").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let claims = claims_with(vec![stub("fifo", &["abc"], false)]);
+        let handle = parse_handle("pilot/abc").unwrap();
+        claims
+            .register_join(&upstream, "nav", "fifo:stub", &handle, 1_000)
+            .unwrap();
+        claims.conn_for(&upstream, "abc").await.unwrap();
+        {
+            let mut reg = claims.registry();
+            let tr = reg.sweep(500_000);
+            assert_eq!(tr.len(), 1, "the seat went elder");
+            assert_eq!(tr[0].to, Step::Elder);
+        }
+        let rooms = claims.reassert(&upstream, "abc", 500_001).await.unwrap();
+        assert_eq!(rooms, vec!["nav".to_string()]);
+        {
+            let reg = claims.registry();
+            assert_eq!(
+                reg.seat_in(&upstream, "nav", "abc").unwrap().step,
+                Step::Active,
+                "presence returns exactly when activity does"
+            );
+        }
+        let seen = room.seen.lock().unwrap();
+        let inits = seen
+            .iter()
+            .filter(|r| r.contains("\"initialize\""))
+            .count();
+        assert_eq!(inits, 2, "the elder's claim was re-opened: {seen:?}");
+        let rejoins: Vec<_> = seen.iter().filter(|r| r.contains("\"join\"") || r.contains("pilot/abc")).collect();
+        assert_eq!(rejoins.len(), 1, "the join it once made was re-asserted: {seen:?}");
+        assert!(
+            rejoins[0].contains("pilot/abc") && rejoins[0].contains("nav"),
+            "re-asserted as itself, in its own room: {}",
+            rejoins[0]
+        );
+        assert!(
+            rejoins[0].contains("\"seatSession\":\"abc\""),
+            "the re-assertion carries the session's DURABLE id — the registry revives the nick with it: {}",
+            rejoins[0]
+        );
+    }
+
+    /// A harness whose live-session list can change — the pod's boot order:
+    /// the ear starts before the harness revives its sessions, and the
+    /// discovery signal (a harness initialize at the mouth) is what
+    /// re-triggers the re-seat.
+    struct MutableHarness {
+        live: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HarnessAdapter for MutableHarness {
+        fn kind(&self) -> &'static str {
+            "pi-rpc"
+        }
+        fn describe(&self) -> String {
+            "pi-rpc:stub".to_string()
+        }
+        fn deliver<'a>(
+            &'a self,
+            _event: &'a serde_json::Value,
+            _frame: &'a str,
+            _dead: &'a std::path::Path,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+        fn attest<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<crate::adapters::AttestedSession>, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let live = self.live.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(live
+                    .into_iter()
+                    .map(|id| crate::adapters::AttestedSession {
+                        id,
+                        last_activity_ms: None,
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    /// The boot re-seat (the roster law): a membership remembered in the
+    /// journal is re-joined at the new run's start — the join carries the
+    /// seat's DURABLE id so the plane's registry revives the nick — and the
+    /// pass is idempotent: the second attempt re-seats nothing.
+    #[tokio::test]
+    async fn the_boot_reseat_rejoins_a_remembered_membership_with_the_durable_id() {
+        let room = stub_room("reseat").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let journal = std::env::temp_dir().join(format!(
+            "chorux-reseat-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&journal);
+        // a prior run remembered one membership
+        {
+            let mut prior = Registry::new(ms_decay(), Some(journal.clone()));
+            prior
+                .register(&upstream, "nav", "fifo:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+                .unwrap();
+        }
+        let claims = Claims::new(
+            Registry::load(ms_decay(), &journal).unwrap(),
+            vec![stub("fifo", &["abc"], false)],
+            client(),
+        );
+        let lines = claims.reseat_remembered(1_050).await;
+        assert!(
+            lines.iter().any(|l| l.contains("re-seated") && l.contains("'abc'")),
+            "{lines:?}"
+        );
+        {
+            let reg = claims.registry();
+            assert_eq!(
+                reg.seat_in(&upstream, "nav", "abc").unwrap().step,
+                Step::Active,
+                "the re-seated membership is live again"
+            );
+        }
+        assert!(
+            claims.conns.lock().unwrap().contains_key(&(upstream.clone(), "abc".into())),
+            "the claim connection is held"
+        );
+        let seen = room.seen.lock().unwrap();
+        let joins: Vec<&String> = seen.iter().filter(|r| r.contains("\"join\"")).collect();
+        assert_eq!(joins.len(), 1, "one re-join: {seen:?}");
+        assert!(joins[0].contains("pilot/abc"), "as itself: {joins:?}");
+        assert!(
+            joins[0].contains("\"seatSession\":\"abc\""),
+            "the durable id rides the re-join — the plane's registry revives the nick: {joins:?}"
+        );
+        drop(seen);
+        // idempotent per run: the discovery retry seats nothing new
+        let again = claims.reseat_remembered(1_100).await;
+        assert!(again.is_empty(), "{again:?}");
+        let seen = room.seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().filter(|r| r.contains("\"join\"")).count(),
+            1,
+            "no second join"
+        );
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    /// The pod's boot order: a session whose harness has not come up stays
+    /// pending (receipted once, never once per pass) and re-seats when the
+    /// harness's discovery signal fires — the ear never seats a ghost.
+    #[tokio::test]
+    async fn an_unattested_session_stays_pending_and_reseats_on_discovery() {
+        let room = stub_room("late").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let journal = std::env::temp_dir().join(format!(
+            "chorux-reseat-late-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&journal);
+        {
+            let mut prior = Registry::new(ms_decay(), Some(journal.clone()));
+            prior
+                .register(&upstream, "nav", "pi-rpc:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+                .unwrap();
+        }
+        let live: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let claims = Claims::new(
+            Registry::load(ms_decay(), &journal).unwrap(),
+            vec![Arc::from(Box::new(MutableHarness { live: live.clone() }) as Box<dyn HarnessAdapter>)],
+            client(),
+        );
+        // boot: nothing attests 'abc' yet — pending, receipted once, no join
+        let lines = claims.reseat_remembered(1_050).await;
+        assert!(lines.iter().any(|l| l.contains("pending")), "{lines:?}");
+        {
+            let seen = room.seen.lock().unwrap();
+            assert!(
+                seen.iter().all(|r| !r.contains("\"join\"")),
+                "no join while the harness is down: {seen:?}"
+            );
+        }
+        // the second pass while still unattested: silent (receipted once)
+        let again = claims.reseat_remembered(1_060).await;
+        assert!(again.is_empty(), "the waiting receipt is once per run: {again:?}");
+        // the harness comes up and attests 'abc' — the discovery retry re-seats
+        live.lock().unwrap().push("abc".into());
+        let lines = claims.reseat_remembered(1_070).await;
+        assert!(lines.iter().any(|l| l.contains("re-seated")), "{lines:?}");
+        let seen = room.seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().filter(|r| r.contains("\"join\"")).count(),
+            1,
+            "exactly one join, on the discovery that attested it"
+        );
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    /// A stub room carrying the plane's namespace law across a daemon
+    /// restart (docs/02): the connections and their Mcp-Session-Ids die with
+    /// the restart, but the remembered nicks do not — a join for a
+    /// remembered nick is refused unless it carries the seatSession that
+    /// first claimed it (the lineage law: the SAME session re-claims its own
+    /// nick; a fresh connection without it would be a new lineage). This is
+    /// the law a re-join must satisfy to revive a nick.
+    struct LineageRoom {
+        port: u16,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn lineage_room(name: &str) -> LineageRoom {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_c = seen.clone();
+        let session_id = format!("{name}-session");
+        let nicks: Arc<Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let nicks_c = nicks.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = seen_c.clone();
+                let nicks = nicks_c.clone();
+                let sid = session_id.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let head_end = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req.len());
+                    let head = req[..head_end].to_string();
+                    let mut body = req[head_end..].to_string();
+                    if let Some(cl) = head.lines().find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().to_string())
+                    }) {
+                        let want: usize = cl.parse().unwrap_or(0);
+                        while body.len() < want {
+                            let m = sock.read(&mut buf).await.unwrap_or(0);
+                            if m == 0 {
+                                break;
+                            }
+                            body.push_str(&String::from_utf8_lossy(&buf[..m]));
+                        }
+                    }
+                    seen.lock().unwrap().push(format!("{head}\u{1}{body}"));
+                    let (status, headers, payload) = if body.contains("\"initialize\"") {
+                        // the restarted daemon: every initialize mints a
+                        // FRESH id — nothing of the old connections is known
+                        (
+                            "200 OK",
+                            format!("mcp-session-id: {sid}\r\n"),
+                            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}",
+                        )
+                    } else if body.contains("\"join\"") {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or_default();
+                        let handle = v
+                            .pointer("/params/arguments/handle")
+                            .and_then(|h| h.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let seat = v
+                            .pointer("/params/arguments/seatSession")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string);
+                        // a bare handle (no session segment) is not this
+                        // law's business: the room seats it like any room
+                        let lineage_ok = match handle.rsplit_once('/') {
+                            Some((nick, session)) => {
+                                let mut nicks = nicks.lock().unwrap();
+                                match nicks.get(nick) {
+                                    None => {
+                                        nicks.insert(nick.to_string(), session.to_string());
+                                        true
+                                    }
+                                    Some(held) => seat.as_deref() == Some(held.as_str()),
+                                }
+                            }
+                            None => true,
+                        };
+                        if lineage_ok {
+                            ("202 Accepted", String::new(), "")
+                        } else {
+                            (
+                                "409 Conflict",
+                                String::new(),
+                                "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"nick already known to the plane — declare your session's seat facts: the same session re-claims its own nick\"}}",
+                            )
+                        }
+                    } else {
+                        ("202 Accepted", String::new(), "")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        LineageRoom { port, seen }
+    }
+
+    /// Card c7a37cc7's edge: the room daemon restarted. Its connections and
+    /// Mcp-Session-Ids died with it, but the plane's remembered nicks did
+    /// not (docs/02) — so a plain re-join would be refused as a NEW lineage.
+    /// The ear's boot re-seat re-joins through a fresh claim carrying the
+    /// membership's DURABLE id, and the nick revives. The control half
+    /// proves the room enforces the law — a join WITHOUT the seatSession is
+    /// refused 409 — so the assertion above is enforced, never theatre: a
+    /// re-seat that dropped the durable id would fail this test loudly.
+    #[tokio::test]
+    async fn a_reseat_rejoins_the_remembered_lineage_after_the_room_daemon_restarted() {
+        let room = lineage_room("restart").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let journal = std::env::temp_dir().join(format!(
+            "chorux-reseat-lineage-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&journal);
+        // the prior run: the session itself joined through the mouth's
+        // shape — a real join on a real claim, the nick seated in the
+        // plane's registry, the membership journaled
+        let prior = Claims::new(
+            Registry::new(ms_decay(), Some(journal.clone())),
+            vec![stub("fifo", &["abc"], false)],
+            client(),
+        );
+        let conn = prior.conn_for(&upstream, "abc").await.unwrap();
+        let resp = client()
+            .post(format!("{upstream}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &conn.mcp_session_id)
+            .body(join_body("nav", "pilot/abc", "abc"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "the original join lands");
+        prior
+            .register_join(
+                &upstream,
+                "nav",
+                "fifo:stub",
+                &parse_handle("pilot/abc").unwrap(),
+                1_000,
+            )
+            .unwrap();
+        drop(prior);
+
+        // the daemon restarted and the ear came back up: the journal is the
+        // only thing that survived on this side. The re-seat must ride a
+        // fresh claim and carry the durable id — the lineage law
+        let claims = Claims::new(
+            Registry::load(ms_decay(), &journal).unwrap(),
+            vec![stub("fifo", &["abc"], false)],
+            client(),
+        );
+        let lines = claims.reseat_remembered(1_050).await;
+        assert!(
+            lines.iter().any(|l| l.contains("re-seated") && l.contains("'abc'")),
+            "{lines:?}"
+        );
+        {
+            let seen = room.seen.lock().unwrap();
+            let joins: Vec<&String> =
+                seen.iter().filter(|r| r.contains("\"join\"")).collect();
+            assert_eq!(joins.len(), 2, "the original join and the re-join: {seen:?}");
+            assert!(
+                joins[1].contains("\"seatSession\":\"abc\""),
+                "the re-join carries the durable id — the lineage revives: {joins:?}"
+            );
+        }
+        // the control: this room refuses a remembered nick whose join does
+        // not carry its own seatSession — the law the re-seat satisfies
+        let conn = claims.conn_for(&upstream, "abc").await.unwrap();
+        let no_lineage = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "join", "arguments": {"group": "nav", "handle": "pilot/abc"}}
+        });
+        let resp = client()
+            .post(format!("{upstream}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &conn.mcp_session_id)
+            .body(no_lineage.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            409,
+            "a join without the seatSession is a new lineage — refused"
+        );
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    /// Card c7a37cc7's edge, pod-shaped: the whole pod restarted — the ear
+    /// boots cold with a journal holding TWO sessions' memberships across
+    /// two universes, the harnesses attest, and every remembered membership
+    /// re-seats in one pass: one join per membership, one claim connection
+    /// per (universe, session), every seat Active again, and the discovery
+    /// retry seats nothing new.
+    #[tokio::test]
+    async fn a_pod_reseat_restores_every_remembered_membership_across_universes() {
+        let room_a = stub_room("pod-a").await;
+        let room_b = stub_room("pod-b").await;
+        let upstream_a = format!("http://127.0.0.1:{}", room_a.port);
+        let upstream_b = format!("http://127.0.0.1:{}", room_b.port);
+        let journal = std::env::temp_dir().join(format!(
+            "chorux-reseat-pod-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&journal);
+        {
+            // the pod before the restart: two sessions, three memberships —
+            // one session plural across two rooms of one universe
+            let mut prior = Registry::new(ms_decay(), Some(journal.clone()));
+            prior
+                .register(
+                    &upstream_a,
+                    "nav",
+                    "fifo:stub",
+                    &parse_handle("pilot/abc").unwrap(),
+                    1_000,
+                )
+                .unwrap();
+            prior
+                .register(
+                    &upstream_a,
+                    "ops",
+                    "fifo:stub",
+                    &parse_handle("pilot/abc").unwrap(),
+                    1_000,
+                )
+                .unwrap();
+            prior
+                .register(
+                    &upstream_b,
+                    "nav",
+                    "pi-rpc:stub",
+                    &parse_handle("watch/xyz").unwrap(),
+                    1_000,
+                )
+                .unwrap();
+        }
+        let claims = Claims::new(
+            Registry::load(ms_decay(), &journal).unwrap(),
+            vec![stub("fifo", &["abc"], false), stub("pi-rpc", &["xyz"], false)],
+            client(),
+        );
+        let lines = claims.reseat_remembered(1_050).await;
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("re-seated")).count(),
+            2,
+            "one re-seat receipt per (universe, session): {lines:?}"
+        );
+        {
+            let reg = claims.registry();
+            assert_eq!(
+                reg.seat_in(&upstream_a, "nav", "abc").unwrap().step,
+                Step::Active
+            );
+            assert_eq!(
+                reg.seat_in(&upstream_a, "ops", "abc").unwrap().step,
+                Step::Active
+            );
+            assert_eq!(
+                reg.seat_in(&upstream_b, "nav", "xyz").unwrap().step,
+                Step::Active
+            );
+        }
+        {
+            let conns = claims.conns.lock().unwrap();
+            assert!(conns.contains_key(&(upstream_a.clone(), "abc".into())));
+            assert!(conns.contains_key(&(upstream_b.clone(), "xyz".into())));
+            assert_eq!(
+                conns.len(),
+                2,
+                "one claim connection per (universe, session) — the plural rooms share theirs"
+            );
+        }
+        let joins_a = room_a
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("\"join\""))
+            .count();
+        let joins_b = room_b
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("\"join\""))
+            .count();
+        assert_eq!(joins_a, 2, "one join per remembered membership in universe A");
+        assert_eq!(joins_b, 1, "one join per remembered membership in universe B");
+        // idempotent: the pod's discovery retry re-seats nothing
+        let again = claims.reseat_remembered(1_100).await;
+        assert!(again.is_empty(), "{again:?}");
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    /// The horizon gate: a remembered membership whose last life is past the
+    /// horizon is concluded at boot — released and journaled with a receipt,
+    /// never resurrected.
+    #[tokio::test]
+    async fn a_remembered_membership_past_the_horizon_is_released_never_resurrected() {
+        let room = stub_room("gone").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let journal = std::env::temp_dir().join(format!(
+            "chorux-reseat-gone-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&journal);
+        {
+            let mut prior = Registry::new(ms_decay(), Some(journal.clone()));
+            prior
+                .register(&upstream, "nav", "fifo:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+                .unwrap();
+        }
+        let claims = Claims::new(
+            Registry::load(ms_decay(), &journal).unwrap(),
+            vec![stub("fifo", &["abc"], false)],
+            client(),
+        );
+        // ms_decay's horizon is 100ms; last life 1_000, now 2_000 — past it
+        let lines = claims.reseat_remembered(2_000).await;
+        assert!(lines.iter().any(|l| l.contains("past the horizon")), "{lines:?}");
+        {
+            let reg = claims.registry();
+            assert!(
+                reg.seat_in(&upstream, "nav", "abc").is_none(),
+                "released, not resurrected"
+            );
+        }
+        let seen = room.seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|r| !r.contains("\"join\"")),
+            "never re-joined: {seen:?}"
+        );
+        // the release is journaled — the next boot does not re-attempt it
+        let records = crate::seats::load_records(&journal).unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|r| matches!(r, crate::seats::Record::Released { .. })),
+            "the conclusion is durable: {records:?}"
+        );
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    #[tokio::test]
+    async fn closing_a_claim_releases_that_universe_and_records_left() {
+        let room = stub_room("closing").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let journal = std::env::temp_dir().join(format!(
+            "chorux-e4ii-close-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&journal);
+        let claims = Claims::new(
+            Registry::new(ms_decay(), Some(journal.clone())),
+            vec![stub("fifo", &["abc"], false)],
+            client(),
+        );
+        claims
+            .register_join(&upstream, "nav", "fifo:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+            .unwrap();
+        claims
+            .register_join(&upstream, "deck", "fifo:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+            .unwrap();
+        // a seat in another universe is a different claim and survives
+        claims
+            .register_join("http://elsewhere:8080", "nav", "fifo:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+            .unwrap();
+        claims.conn_for(&upstream, "abc").await.unwrap();
+
+        let released = claims.close(&upstream, "abc", "session gone — ghost", 9_000).await;
+        assert_eq!(released.len(), 2, "both rooms of THAT universe: {released:?}");
+        let mut rooms: Vec<String> = released.iter().map(|r| r.room.clone()).collect();
+        rooms.sort();
+        assert_eq!(rooms, vec!["deck".to_string(), "nav".to_string()]);
+        {
+            let reg = claims.registry();
+            assert!(reg.seat_in(&upstream, "nav", "abc").is_none());
+            assert!(reg.seat_in(&upstream, "deck", "abc").is_none());
+            assert!(
+                reg.seat_in("http://elsewhere:8080", "nav", "abc").is_some(),
+                "another universe's seat is another claim"
+            );
+        }
+        // `Left` is RECORDED, not merely forgotten: the journal says so, by
+        // name, per room.
+        let records = crate::seats::load_records(&journal).unwrap();
+        let lefts: Vec<(String, String, String)> = records
+            .iter()
+            .filter_map(|r| match r {
+                crate::seats::Record::Released {
+                    room,
+                    session,
+                    reason,
+                    ..
+                } => Some((room.clone(), session.clone(), reason.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lefts.len(), 2, "one Left per seat: {records:?}");
+        assert!(lefts.iter().all(|(_, s, r)| s == "abc" && r.contains("ghost")));
+        assert!(claims.conns.lock().unwrap().is_empty(), "the claim is gone");
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    #[tokio::test]
+    async fn seats_in_names_the_rooms_and_steps_for_one_universe() {
+        let claims = claims_with(vec![stub("fifo", &["abc"], false)]);
+        let h = parse_handle("pilot/abc").unwrap();
+        claims.register_join("u1", "nav", "fifo:stub", &h, 1_000).unwrap();
+        claims.register_join("u2", "deck", "fifo:stub", &h, 1_000).unwrap();
+        let in_u1 = claims.seats_in("u1", "abc");
+        assert_eq!(in_u1, vec![("nav".to_string(), Step::Active)]);
+        assert!(claims.seats_in("u3", "abc").is_empty(), "no claim there");
+    }
+
+    #[tokio::test]
+    async fn a_registered_join_is_recorded_and_a_life_renews_it() {
+        let claims = claims_with(vec![stub("fifo", &["abc"], false)]);
+        let handle = parse_handle("pilot/abc").unwrap();
+        claims
+            .register_join("http://room:8080", "nav", "fifo:stub", &handle, 1_000)
+            .unwrap();
+        {
+            let reg = claims.registry();
+            let seat = reg.seat_in("http://room:8080", "nav", "abc").unwrap();
+            assert_eq!(seat.handle.name, "pilot");
+            assert_eq!(seat.last_life_ms, 1_000);
+        }
+        assert!(claims.life("abc", 5_000).unwrap(), "a seat exists: renewed");
+        assert_eq!(
+            claims
+                .registry()
+                .seat_in("http://room:8080", "nav", "abc")
+                .unwrap()
+                .last_life_ms,
+            5_000
+        );
+        // a session with no seat is not a fault and never becomes one
+        assert!(!claims.life("nosuch", 5_000).unwrap());
+        assert!(claims.registry().seats_for("nosuch").is_empty());
+    }
+    // ---- discover: reconcile, never invent (docs/14) --------------------
+
+    #[tokio::test]
+    async fn reconcile_continues_the_living_releases_ghosts_and_never_seats() {
+        let claims = claims_with(vec![stub("fifo", &["abc"], false)]);
+        let h = parse_handle("pilot/abc").unwrap();
+        claims.register_join("u1", "nav", "fifo:stub", &h, 1_000).unwrap();
+        let lines = claims.reconcile_all(2_000).await;
+        assert!(
+            lines.iter().any(|l| l.contains("continues") && l.contains("abc")),
+            "a remembered seat whose session stands continues: {lines:?}"
+        );
+        assert!(claims
+            .registry()
+            .seat_in("u1", "nav", "abc")
+            .is_some());
+
+        // the harness comes back WITHOUT that session: the seat is a ghost
+        let claims = claims_with(vec![stub("fifo", &[], false)]);
+        claims
+            .register_join("u1", "nav", "fifo:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+            .unwrap();
+        let lines = claims.reconcile_all(2_000).await;
+        assert!(
+            lines.iter().any(|l| l.contains("ghost") && l.contains("abc")),
+            "a seat whose session is gone is released, loud: {lines:?}"
+        );
+        assert!(claims.registry().seat_in("u1", "nav", "abc").is_none());
+        // an attested session that never joined gets NOTHING
+        assert!(
+            claims.registry().seats_for("abc").is_empty(),
+            "the ear never seats on anyone's behalf"
+        );
+    }
+
+    /// "Cannot attest" must never look like "gone": a harness that cannot
+    /// answer leaves its remembered seats untouched.
+    #[tokio::test]
+    async fn a_harness_that_cannot_attest_leaves_its_seats_standing() {
+        let claims = claims_with(vec![stub("fifo", &["abc"], true)]);
+        claims
+            .register_join("u1", "nav", "fifo:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+            .unwrap();
+        let lines = claims.reconcile_all(2_000).await;
+        assert!(
+            lines.iter().any(|l| l.contains("cannot attest")),
+            "the refusal is named: {lines:?}"
+        );
+        assert!(
+            claims.registry().seat_in("u1", "nav", "abc").is_some(),
+            "a silent harness releases nothing"
+        );
+    }
+
+    /// Decay past the horizon marks the elder; closing its claim is the
+    /// caller's act (that is what records `Left` in the room), and the seat
+    /// itself stays carried so its exact name can still wake it.
+    #[tokio::test]
+    async fn a_swept_seat_becomes_an_elder_still_carried_after_its_claim_closes() {
+        let room = stub_room("elder").await;
+        let upstream = format!("http://127.0.0.1:{}", room.port);
+        let claims = claims_with(vec![stub("fifo", &["abc"], false)]);
+        claims
+            .register_join(&upstream, "nav", "fifo:stub", &parse_handle("pilot/abc").unwrap(), 1_000)
+            .unwrap();
+        claims.conn_for(&upstream, "abc").await.unwrap();
+
+        let transitions = claims.sweep(u64::MAX / 2);
+        assert_eq!(transitions.len(), 1, "one seat changed");
+        assert_eq!(transitions[0].to, Step::Elder);
+        let closed = claims.release_connection(&upstream, "abc").await;
+        assert!(closed, "the elder's claim was closed");
+        assert!(
+            claims.conns.lock().unwrap().is_empty(),
+            "the room's connection is gone, which is what records Left"
+        );
+        let reg = claims.registry();
+        let seat = reg
+            .seat_in(&upstream, "nav", "abc")
+            .expect("the EAR still carries the elder");
+        assert_eq!(seat.step, Step::Elder);
+    }
+}

@@ -1,0 +1,76 @@
+@startuml bootstrap-journal-stance
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:72969bdb-ccfc-4de3-a5d3-d5cbd7e276f7]]
+' [[card:e3b1a4f2-8c6d-4a92-9f15-2d7c8e0b6a31]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/RoomRegistry.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/LedgerJournal.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/ChatRoom.kt]]
+' [[depicts:src/main/resources/application.yml]]
+' [[depicts:src/test/kotlin/it/coining/chorux/room/BootstrapJournalStanceTest.kt]]
+' [[references:docs/02-message-protocol.md]]
+' [[references:docs/diagrams/20-harness-join-wake-reply-lifecycle.puml]]
+title Start-of-life — one stance, read once, never guessed
+skinparam packageStyle rectangle
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+.loss {
+  BackGroundColor #F8CECC
+  LineColor #B85450
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — universe stance & durable journal
+  <back:#FFF4CC> outboard </back> — deployment environment input
+  <back:#F8CECC> loss class </back> — honest in-memory stance
+end legend
+
+actor "pod start-of-life" as POD
+
+rectangle "RoomRegistry (one process = one universe)" as REG <<infra>> {
+  rectangle "the stance, decided ONCE\nprivate val journalDir" as STANCE <<infra>>
+  rectangle "companion resolveJournalDir(configured)" as RESOLVE <<infra>>
+  rectangle "journalFor(group)" as JF <<infra>>
+}
+
+cloud "CHORUX_LEDGER_DIR\n(unset = placeholder expands to \"\")" as ENV <<outboard>>
+rectangle "LedgerJournal.open(dir, group)\ncreates the dir, refuses loud on failure" as LJ <<infra>>
+rectangle "ChatRoom(group, limit, journal)\nreplay() on formation" as CR <<infra>>
+rectangle "in-memory room\n(declared, not accidental)" as MEM <<loss>>
+
+POD --> ENV : reads the deployment stance
+ENV --> RESOLVE : "" | "   " | "/some/dir"
+RESOLVE --> STANCE : null  = in-memory by declaration
+RESOLVE --> STANCE : Path  = durability committed
+RESOLVE ..> RESOLVE : unusable path -> IllegalStateException (L11)
+STANCE --> JF
+JF --> LJ : journalDir != null
+JF --> MEM : journalDir == null
+LJ --> CR : verified journal
+MEM --> CR : empty in-memory room
+CR --> CR : sealed history + chain head resume;\noccupants are live facts (L19)
+CR --> POD : readiness opens after warm
+
+note bottom of STANCE
+  The defect this cures: the stanza says blank = in-memory,
+  but an unset variable arrives as "" — not null. Reading
+  "" as "no journal" per room re-decided the stance after
+  the deployment had already declared one, and the thread
+  was lost on the next restart with no error anywhere.
+end note
+
+note right of MEM #F8CECC
+  the loss class, named:
+  a room formed here promises
+  nothing past the process —
+  said out loud, never assumed
+end note
+
+@enduml
