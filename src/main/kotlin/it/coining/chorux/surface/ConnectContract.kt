@@ -17,7 +17,7 @@ object ConnectContract {
     const val SERVER_NAME = "chorux"
     // MUST equal build.gradle.kts `version` — ConnectContractTest pins the
     // equality; a release bump that forgets this const fails loud in CI
-    const val SERVER_VERSION = "1.0.0"
+    const val SERVER_VERSION = "1.0.3"
     const val PROTOCOL = "STREAMABLE"
     const val STREAM_PATH = "/rooms/{group}/events.stream"
     /** The live rooms' read surface (GET /rooms): every room this daemon holds, read-only (L8: data, never a fifth tool). */

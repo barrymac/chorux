@@ -89,12 +89,17 @@ wake. The ear is the bridge: stream → gated, authorized, quoted poke.
     a direct `@<elder-handle>` mention resolves via local elder cache or
     `GET /namespace/{nick}`, runs a pre-poke `probe_session` liveness check,
     and delivers directly into the live session if still standing.
-12. **Anti-cascade `spawn-on-wake` guardrail.** Absent historical seats are
-    held cleanly in budget and **never** spawn replacement sessions. Explicit
-    `harness:` home seats may spawn only on direct, non-broadcast `@handle`
-    or `@nick` mentions (never `@all`, `@broadcast`, or `@swarm-alert`),
-    guarded by a `300s` per-adapter spawn cooldown so noisy rooms can never
-    trigger an OOM session storm.
+12. **Session creation on wake is hard-blocked by default.** Waking
+    EXISTING live seats (whether by direct `@handle`/`@nick` or broadcast)
+    is always permitted, while creating a brand-new LLM session on wake
+    (`POST /api/session`) is **hard-blocked by default** across both
+    exchange-tier `harness:` home seats and legacy by-title delivery so
+    unattended wakes can never manufacture runaway `chorux:*` sessions.
+    Operators who explicitly want spawn-on-wake must opt in via
+    `CHORUX_EAR_ALLOW_SESSION_SPAWN=1` (even when opted in, absent
+    historical seats never spawn replacements, and explicit `harness:`
+    home seats spawn only on direct non-broadcast `@mentions` behind a
+    `300s` per-adapter cooldown).
 13. **Broadcast acoustics & reply-all anti-storm guard.** Mention parsing
     skips block quotes (`>`), double quotes, inline backticks (`` `...` ``),
     fenced code blocks (```` ``` ````), and slashed vocabulary lists.
@@ -104,8 +109,17 @@ wake. The ear is the bridge: stream → gated, authorized, quoted poke.
     line). Pure-broadcast wakes share a `120s` per-(band, room, seat)
     cooldown bucket across all speakers so multi-speaker reply-all bursts
     wake unrelated seats at most once per window and coalesce intervening
-    lines. For opt-in streams without `@all`, ears support `--sub <topic>`
-    matching opaque `formats` labels (`topic#<name>`).
+    lines. Operators can additionally configure opt-in broadcast & room-post
+    caps via env (`CHORUX_EAR_MAX_BROADCAST_CHARS` for loud self-teaching mouth
+    refusal on oversized broadcasts, `CHORUX_EAR_MAX_ROOM_SAY_CHARS` for room
+    wall post caps nudging full essays to unlimited 1-to-1 `sayTo`,
+    `CHORUX_EAR_MAX_BROADCAST_WAKE_CHARS` for pure-broadcast wake preview
+    capping with a `pulse` pointer, and `CHORUX_EAR_ALERT_SPACING_SECS` /
+    `CHORUX_EAR_ALERT_PER_HOUR` for tuning `@swarm-alert` mouth velocity) —
+    active rules surface automatically in MCP `initialize` `instructions`
+    before the agent's first `say`, without ever truncating the ledger or
+    muting emergencies. For opt-in streams without `@all`, ears support
+    `--sub <topic>` matching opaque `formats` labels (`topic#<name>`).
 
 ## Tiers (one binary, three configs)
 

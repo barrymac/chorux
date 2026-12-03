@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "it.coining"
-version = "1.0.0"
+version = "1.0.3"
 description = "The fleet coordination-signal plane — chorus + x. It's just a chat room."
 
 java {
@@ -114,6 +114,18 @@ kotlin {
 
 tasks.withType<Test> {
 	useJUnitPlatform()
+	// A hung test must red as itself, never as a cancelled pipeline. PR #163's
+	// pull_request pipeline (965) ran until Woodpecker's 60-minute limit and
+	// was cancelled — no failing step, no failing test named — while the push
+	// leg on the identical tree was green in five minutes and the suite green
+	// locally on every run. Nothing in a test is worth waiting an hour for:
+	// the suite's own longest bound is the cadence stress's 120 s
+	// (TransportCadenceStressTest.BOUND_SECONDS), so every testable and
+	// lifecycle method gets a preemptive default 1.5x that.
+	// Preemptive (SEPARATE_THREAD) is the point: the same-thread mode only
+	// reports a timeout AFTER the body returns, which a wedge never does.
+	systemProperty("junit.jupiter.execution.timeout.default", "180 s")
+	systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
 }
 
 // the version's single truth is `version` above: @BUILD_VERSION@ in

@@ -33,7 +33,10 @@ class MethodNotFoundStreamCompletionTest {
     private val http: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
 
     private fun initialize(): String {
-        val res = http.send(
+        // bounded on the whole response (BoundedHttp), like postWithId below:
+        // initialize is an id-bearing POST too — answered as SSE
+        val res = BoundedHttp.send(
+            http,
             HttpRequest.newBuilder(URI.create("http://localhost:$port/mcp"))
                 .header("Content-Type", "application/json")
                 .header("Accept", McpTransportContract.ACCEPT_HEADER)
@@ -44,7 +47,6 @@ class MethodNotFoundStreamCompletionTest {
                     )
                 )
                 .build(),
-            HttpResponse.BodyHandlers.ofString(),
         )
         assertEquals(200, res.statusCode(), "initialize must mint a session")
         return res.headers().firstValue(McpTransportContract.SESSION_HEADER).orElseThrow {
@@ -70,14 +72,14 @@ class MethodNotFoundStreamCompletionTest {
     }
 
     private fun release(sessionId: String) {
-        http.send(
+        BoundedHttp.send(
+            http,
             HttpRequest.newBuilder(URI.create("http://localhost:$port/mcp"))
                 .header("Accept", McpTransportContract.ACCEPT_HEADER)
                 .header(McpTransportContract.SESSION_HEADER, sessionId)
                 .timeout(Duration.ofSeconds(5))
                 .DELETE()
                 .build(),
-            HttpResponse.BodyHandlers.ofString(),
         )
     }
 

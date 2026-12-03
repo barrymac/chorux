@@ -45,7 +45,9 @@ class TransportSessionTest {
             .timeout(Duration.ofSeconds(20))
             .POST(HttpRequest.BodyPublishers.ofString(body))
         headers.forEach { (k, v) -> b = b.header(k, v) }
-        return http.send(b.build(), HttpResponse.BodyHandlers.ofString())
+        // bounded on the whole response (BoundedHttp): every call here is an
+        // SSE-answered POST whose termination is the contract under test
+        return BoundedHttp.send(http, b.build())
     }
 
     private fun rpc(id: Int, method: String, params: String): String =
@@ -144,11 +146,11 @@ class TransportSessionTest {
         assertTrue(holds(sid, group, "leaver"))
         assertTrue(liveness.lastLife(sid) != null, "the connection has a liveness clock")
 
-        val del = http.send(
+        val del = BoundedHttp.send(
+            http,
             HttpRequest.newBuilder(URI.create("http://localhost:$port/mcp"))
                 .header(McpTransportContract.SESSION_HEADER, sid)
                 .DELETE().timeout(Duration.ofSeconds(20)).build(),
-            HttpResponse.BodyHandlers.ofString(),
         )
         assertTrue(del.statusCode() in 200..299, "DELETE answered ${del.statusCode()}")
         assertTrue(!holds(sid, group, "leaver"), "DELETE must release the connection's seats (docs/02 Left)")

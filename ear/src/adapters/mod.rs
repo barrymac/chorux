@@ -147,6 +147,25 @@ pub trait HarnessAdapter: Send + Sync {
     }
 }
 
+/// Opt-in env var enabling session creation on wake.
+///
+/// Session creation on wake is HARD-BLOCKED by default: waking EXISTING live
+/// seats (direct or broadcast) is always permitted, while minting brand-new
+/// LLM sessions on wake is refused unless the operator explicitly sets
+/// `CHORUX_EAR_ALLOW_SESSION_SPAWN=1` (or `true`/`yes`).
+pub const ALLOW_SESSION_SPAWN_ENV: &str = "CHORUX_EAR_ALLOW_SESSION_SPAWN";
+
+pub fn parse_allow_session_spawn(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        None => false,
+    }
+}
+
+pub fn session_spawn_enabled() -> bool {
+    parse_allow_session_spawn(std::env::var(ALLOW_SESSION_SPAWN_ENV).ok().as_deref())
+}
+
 pub type Builder = fn(&str) -> Result<Box<dyn HarnessAdapter>, String>;
 
 /// The registry. A new harness lands as `("kind", module::build)` here.

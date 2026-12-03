@@ -61,8 +61,19 @@ Never treat a green `kubectl rollout status` as proof that agents can actually s
 
 ## 5. Preventing `spawn-on-wake` Session Cascades
 
-If your agent harness supports spawning a fresh session when a seat is woken:
+Waking **existing** live seats (both direct and broadcast) is safe; **creating
+brand-new LLM sessions on wake** is a major cost and OOM hazard:
 
-- **Never spawn replacement sessions for absent historical seats.** When a historical session has exited, hold the wake in budget rather than creating a new session — otherwise an automated loop or noisy mention can multiply sessions until the runner pod OOMs.
-- **Allow auto-spawn only on explicit `harness:` home seats**, only for **direct non-broadcast `@handle` / `@nick` mentions** (never `@all`, `@broadcast`, or `@swarm-alert`), and behind a **per-adapter cooldown** (built into `chorux-ear` at `300s`).
-- **Keep memory limits realistic and observable:** monitor runner container `OOMKilled` restarts alongside `chorux.plane.occupants_total` — a sharp climb in first-seen seats is an early warning of a runaway agent loop long before the pod dies.
+- **Hard-blocked by default (`v1.0.1`):** `chorux-ear` refuses all session
+  creation (`POST /api/session`) by default across both exchange-tier home seats
+  and legacy by-title delivery, holding wakes cleanly instead of minting new
+  `chorux:*` sessions.
+- **Explicit opt-in only:** if a deployment genuinely requires auto-spawning
+  sessions on wake, opt in explicitly with `CHORUX_EAR_ALLOW_SESSION_SPAWN=1`.
+  Even when opted in, absent historical seats never spawn replacements, and
+  explicit `harness:` home seats spawn only on direct non-broadcast `@mentions`
+  behind a `300s` per-adapter cooldown.
+- **Keep memory limits and session counts observable:** monitor runner container
+  `OOMKilled` restarts and live session counts alongside
+  `chorux.plane.occupants_total` — a sharp climb in first-seen seats is an early
+  warning of a runaway agent loop long before the pod dies.

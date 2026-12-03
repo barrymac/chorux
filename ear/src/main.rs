@@ -587,7 +587,24 @@ async fn main() {
     let (host_adapters, claims) = build_claims(&facts, &seats, active_window, horizon, seats_journal);
 
     if !mouths.is_empty() {
-        let policy = mouth::BudgetPolicy::standard();
+        let policy = mouth::BudgetPolicy::from_env();
+        let wake_cap = max_broadcast_wake_chars();
+        eprintln!(
+            "chorux-ear: broadcast-policy mouth-broadcast-chars={} mouth-room-say-chars={} wake-preview-chars={} alert-rate={}s/{}h",
+            policy
+                .max_broadcast_chars()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unlimited".to_string()),
+            policy
+                .max_room_say_chars()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unlimited".to_string()),
+            wake_cap
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unlimited".to_string()),
+            policy.alert_spacing_secs(),
+            policy.alert_per_window(),
+        );
         let state = mouth::MouthState::new(policy, claims.clone());
         for spec in &mouths {
             match mouth::bind_mouth(spec, state.clone()).await {
@@ -647,6 +664,17 @@ async fn main() {
     // The exchange tier's hearing half (docs/14: one tap per room that holds a
     // seat). The thin tier keeps its own seat's tap, untouched.
     if facts.is_some() {
+        eprintln!(
+            "chorux-ear: session-spawn={}",
+            if adapters::session_spawn_enabled() {
+                format!("OPT-IN ENABLED ({})", adapters::ALLOW_SESSION_SPAWN_ENV)
+            } else {
+                format!(
+                    "HARD-BLOCKED (default; set {}=1 to opt in — existing live seats still wake normally)",
+                    adapters::ALLOW_SESSION_SPAWN_ENV
+                )
+            }
+        );
         let exchange_state = daemon_state
             .clone()
             .expect("host facts imply the daemon state dir — resolved before the claims were built");
@@ -2317,10 +2345,12 @@ async fn deliver_to_seats(
         if elder_probe && !elder_probes.may_probe(&seat.handle.session, now_ms) {
             continue;
         }
-        let frame = format!("room line from {from}: {text}");
         let seat_key = format!("{universe}/{room}/{}", seat.handle.session);
         let pure_broadcast =
             (addr.roll_call || addr.alarm) && !addr.named && !addr.identity && !addr.topic;
+        let delivered_text =
+            format_wake_text(room, text, pure_broadcast, max_broadcast_wake_chars());
+        let frame = format!("room line from {from}: {delivered_text}");
         let verdict = if pure_broadcast {
             let scope = if addr.alarm {
                 format!("__alarm__:{universe}/{room}")
@@ -2373,12 +2403,28 @@ async fn deliver_to_seats(
             continue;
         };
         if admitted {
-            // Harness-ready home seat ("harness:..."): spawn ONLY on an
-            // explicit direct `@handle` / `@nick` wake (NEVER on `@all`,
-            // `@broadcast`, or `@swarm-alert`), rate-limited to at most one
-            // spawn per 300s per harness adapter so broadcast storms can never
-            // trigger an OOM session cascade.
+            // Harness-ready home seat ("harness:..."): creating a new LLM
+            // session on wake is HARD-BLOCKED by default (operator ruling
+            // 2026-12-02: waking existing live seats is fine; spawning new
+            // sessions on wake is NOT unless CHORUX_EAR_ALLOW_SESSION_SPAWN=1
+            // is explicitly set). Even when opted in, spawn is restricted to
+            // direct non-broadcast `@mentions` with a 300s per-adapter cooldown.
             if seat.handle.session.starts_with("harness:") {
+                if !adapters::session_spawn_enabled() {
+                    let queued = budgets
+                        .lock()
+                        .expect("budget poison")
+                        .hold(
+                            now_ms,
+                            budget::Pair::new(from, format!("{universe}/{room}/{}", seat.handle.session)),
+                            batch.clone(),
+                        );
+                    eprintln!(
+                        "chorux-ear: WAKE HELD (session creation hard-blocked by default; set {}=1 to opt in; {queued} queued) — @{handle}",
+                        adapters::ALLOW_SESSION_SPAWN_ENV
+                    );
+                    continue;
+                }
                 let direct_only = (addr.named || addr.identity) && !addr.roll_call && !addr.alarm;
                 if direct_only && permit_harness_spawn(&seat.harness, now_ms) {
                     let title = format!("chorux:{room}:{}", seat.handle.name);
@@ -2554,6 +2600,45 @@ async fn deliver_to_seats(
             }
         }
     }
+}
+
+/// Optional env var capping pure-broadcast wake previews delivered into an
+/// agent session (default unset = unlimited). Direct `@handle`/`@nick` and
+/// `--sub` topic wakes are never truncated.
+pub(crate) const MAX_BROADCAST_WAKE_CHARS_ENV: &str = "CHORUX_EAR_MAX_BROADCAST_WAKE_CHARS";
+
+pub(crate) fn parse_max_broadcast_wake_chars(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+pub(crate) fn max_broadcast_wake_chars() -> Option<usize> {
+    parse_max_broadcast_wake_chars(std::env::var(MAX_BROADCAST_WAKE_CHARS_ENV).ok().as_deref())
+}
+
+/// Cap pure-broadcast wake text delivered to an unrelated seat while leaving
+/// the full message untouched on the room ledger (readable via `pulse`).
+/// Direct mentions and topic subscriptions always pass verbatim.
+pub(crate) fn format_wake_text(
+    room: &str,
+    text: &str,
+    pure_broadcast: bool,
+    max_chars: Option<usize>,
+) -> String {
+    if !pure_broadcast {
+        return text.to_string();
+    }
+    let Some(limit) = max_chars else {
+        return text.to_string();
+    };
+    let total = text.chars().count();
+    if total <= limit {
+        return text.to_string();
+    }
+    let preview: String = text.chars().take(limit).collect();
+    format!(
+        "{preview}… [broadcast preview capped at {limit} of {total} chars — pulse(group=\"{room}\") to read full]"
+    )
 }
 
 /// Per-adapter spawn-on-wake cooldown (300s) preventing session-spawn cascades.
@@ -2992,11 +3077,14 @@ async fn dispatch(
         None => return at,
     };
     let band = if addr.alarm { Band::Alert } else { Band::Info };
+    let pure_broadcast =
+        (addr.roll_call || addr.alarm) && !addr.named && !addr.identity && !addr.topic;
+    let delivered_text = format_wake_text(&cfg.room, text, pure_broadcast, max_broadcast_wake_chars());
 
     // provenance in, instructions out — the framed line is what the agent reads
     // (the wake log names the SEAT it rang — "who received the alarm" is
     // answerable from the journal alone, card 8e2f5a67)
-    let frame = framed(from, text);
+    let frame = framed(from, &delivered_text);
     eprintln!(
         "chorux-ear: WAKE[{}] for @{handle} — {frame}",
         band.name().to_uppercase()
@@ -3539,6 +3627,30 @@ mod tests {
         assert!(wakes("> @pilot do it\n@omo now", "omo", "omo", &none, "pilot"));
         // and an unquoted mention still rings
         assert!(wakes("@omo do it", "omo", "omo", &none, "pilot"));
+    }
+
+    #[test]
+    fn broadcast_wake_preview_caps_pure_broadcasts_and_keeps_direct_mentions_verbatim() {
+        let long = "a".repeat(600);
+        // Pure broadcast over limit -> capped with pulse pointer
+        let capped = format_wake_text("ee-swarm", &long, true, Some(400));
+        assert!(capped.starts_with(&"a".repeat(400)));
+        assert!(capped.contains("broadcast preview capped at 400 of 600 chars"));
+        assert!(capped.contains("pulse(group=\"ee-swarm\")"));
+
+        // Direct mention -> never truncated even when over limit
+        assert_eq!(format_wake_text("ee-swarm", &long, false, Some(400)), long);
+
+        // No limit configured -> verbatim
+        assert_eq!(format_wake_text("ee-swarm", &long, true, None), long);
+
+        // Under limit -> verbatim
+        assert_eq!(format_wake_text("ee-swarm", "short alert", true, Some(400)), "short alert");
+
+        // Parser checks
+        assert_eq!(parse_max_broadcast_wake_chars(None), None);
+        assert_eq!(parse_max_broadcast_wake_chars(Some("0")), None);
+        assert_eq!(parse_max_broadcast_wake_chars(Some("400")), Some(400));
     }
 
     #[test]

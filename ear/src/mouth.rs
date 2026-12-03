@@ -34,6 +34,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,24 @@ pub(crate) const ALERT_WINDOW: Duration = Duration::from_secs(3600);
 /// cross-posts; an hour-later genuine restatement passes.
 pub(crate) const DEDUP_WINDOW: Duration = Duration::from_secs(600);
 
+/// Optional env var capping broadcast (`@all`/`@broadcast`/`@swarm-alert`)
+/// length at the mouth (default unset = unlimited). When set to a positive
+/// character count (e.g. `400`), oversized broadcasts are refused loud with
+/// an MCP error telling the speaker to keep alerts brief and address peers
+/// directly for long discussions. Directed speech is never broadcast-capped.
+pub(crate) const MAX_BROADCAST_CHARS_ENV: &str = "CHORUX_EAR_MAX_BROADCAST_CHARS";
+/// Optional env var capping ANY room wall `say(...)` post length at the mouth
+/// (default unset = unlimited). Encourages concise room walls ("not for the
+/// room — sending full details via sayTo") while leaving 1-to-1 `sayTo(...)`
+/// completely unlimited.
+pub(crate) const MAX_ROOM_SAY_CHARS_ENV: &str = "CHORUX_EAR_MAX_ROOM_SAY_CHARS";
+/// Optional env var overriding `@swarm-alert` minimum spacing in seconds
+/// (default `5`).
+pub(crate) const ALERT_SPACING_SECS_ENV: &str = "CHORUX_EAR_ALERT_SPACING_SECS";
+/// Optional env var overriding `@swarm-alert` rolling hourly budget per
+/// `(handle, room)` (default `30`).
+pub(crate) const ALERT_PER_HOUR_ENV: &str = "CHORUX_EAR_ALERT_PER_HOUR";
+
 /// The bands a speaker's line can carry, mouth-side. (The ear's `classify`
 /// answers "does this wake ME"; this answers "what does this cost THE ROOM"
 /// — a different question, so no self-noise clause here.)
@@ -71,11 +90,12 @@ pub(crate) enum MouthBand {
 }
 
 /// docs/09's tokens over the speaker's own text: the highest-amplitude
-/// token wins the line, in any order.
+/// header broadcast token wins the line, in any order (aligned with the
+/// listener's header-only, quote/code-safe broadcast parser).
 pub(crate) fn broadcast_band(text: &str) -> MouthBand {
     let mut info = false;
     let mut alert = false;
-    for token in crate::mention_tokens(text) {
+    for token in crate::broadcast_tokens_in_header(text) {
         match token.as_str() {
             "swarm-alert" => alert = true,
             "all" | "broadcast" => info = true,
@@ -91,7 +111,7 @@ pub(crate) fn broadcast_band(text: &str) -> MouthBand {
     }
 }
 
-/// Velocity policy. Production is [BudgetPolicy::standard]; tests inject
+/// Velocity policy. Production is [BudgetPolicy::from_env]; tests inject
 /// millisecond-scale values — no clock mocking, the table takes `at`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BudgetPolicy {
@@ -102,6 +122,8 @@ pub(crate) struct BudgetPolicy {
     alert_per_window: u32,
     alert_window: Duration,
     dedup_window: Duration,
+    max_broadcast_chars: Option<usize>,
+    max_room_say_chars: Option<usize>,
 }
 
 impl BudgetPolicy {
@@ -114,6 +136,96 @@ impl BudgetPolicy {
             alert_per_window: ALERT_PER_WINDOW,
             alert_window: ALERT_WINDOW,
             dedup_window: DEDUP_WINDOW,
+            max_broadcast_chars: None,
+            max_room_say_chars: None,
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var(MAX_BROADCAST_CHARS_ENV).ok().as_deref(),
+            std::env::var(MAX_ROOM_SAY_CHARS_ENV).ok().as_deref(),
+            std::env::var(ALERT_SPACING_SECS_ENV).ok().as_deref(),
+            std::env::var(ALERT_PER_HOUR_ENV).ok().as_deref(),
+        )
+    }
+
+    pub(crate) fn from_env_values(
+        max_broadcast_chars: Option<&str>,
+        max_room_say_chars: Option<&str>,
+        alert_spacing_secs: Option<&str>,
+        alert_per_hour: Option<&str>,
+    ) -> Self {
+        let mut p = Self::standard();
+        if let Some(n) = max_broadcast_chars
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+        {
+            p.max_broadcast_chars = Some(n);
+        }
+        if let Some(n) = max_room_say_chars
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+        {
+            p.max_room_say_chars = Some(n);
+        }
+        if let Some(secs) = alert_spacing_secs.and_then(|s| s.trim().parse::<u64>().ok()) {
+            p.alert_spacing = Duration::from_secs(secs);
+        }
+        if let Some(n) = alert_per_hour
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+        {
+            p.alert_per_window = n;
+        }
+        p
+    }
+
+    pub(crate) fn max_broadcast_chars(&self) -> Option<usize> {
+        self.max_broadcast_chars
+    }
+
+    pub(crate) fn max_room_say_chars(&self) -> Option<usize> {
+        self.max_room_say_chars
+    }
+
+    pub(crate) fn alert_spacing_secs(&self) -> u64 {
+        self.alert_spacing.as_secs()
+    }
+
+    pub(crate) fn alert_per_window(&self) -> u32 {
+        self.alert_per_window
+    }
+
+    /// Surface active opt-in mouth caps directly in MCP `initialize`
+    /// `result.instructions` so every agent learns the rules BEFORE sending
+    /// its first `say` (returns `None` when no opt-in cap/override is set).
+    pub(crate) fn initialize_instructions_addendum(&self) -> Option<String> {
+        let mut rules = Vec::new();
+        if let Some(n) = self.max_broadcast_chars {
+            rules.push(format!(
+                "- Broadcasts (@all, @broadcast, @swarm-alert) are capped at {n} chars — use them ONLY for a short opening alert (symptom + scope + topic room), never for replies or multi-round investigations."
+            ));
+        }
+        if let Some(n) = self.max_room_say_chars {
+            rules.push(format!(
+                "- Room wall say(...) posts are capped at {n} chars — keep room messages concise (decisions, status, pointers) and move long essays or forensic dumps 1-to-1 via sayTo(...) (unlimited): e.g. \"not for the room — sending full details via sayTo\"."
+            ));
+        }
+        if self.alert_spacing != ALERT_SPACING || self.alert_per_window != ALERT_PER_WINDOW {
+            rules.push(format!(
+                "- @swarm-alert velocity on this host: max 1 every {}s, {} per hour per room.",
+                self.alert_spacing.as_secs(),
+                self.alert_per_window
+            ));
+        }
+        if rules.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "HOST MOUTH RULES (enforced before delivery — oversized posts are refused loud, never silently truncated):\n{}",
+                rules.join("\n")
+            ))
         }
     }
 }
@@ -152,7 +264,41 @@ impl BudgetTable {
         text: &str,
         at: Instant,
     ) -> Result<(), Refusal> {
-        // exact-byte dedup first: it applies whatever band the line carries
+        // Optional opt-in broadcast length cap: only the opening alert should
+        // broadcast; long discussions must drop @all/@swarm-alert and address
+        // peers directly (or move to a topic room).
+        if band != MouthBand::Direct {
+            if let Some(limit) = policy.max_broadcast_chars {
+                let len = text.chars().count();
+                if len > limit {
+                    return Err(Refusal {
+                        law: "broadcast-length",
+                        message: format!(
+                            "mouth refusal (broadcast length): your broadcast (@all/@broadcast/@swarm-alert) was NOT sent — {len} chars exceeds this host's {limit}-char broadcast cap. Broadcasts ring every active seat in '{room}' and interrupt unrelated agents; only a short opening alert (symptom + scope + topic room) belongs on @swarm-alert/@all, never a multi-paragraph reply or investigation. Next: (1) drop @swarm-alert/@all and address @<peer> directly, (2) move multi-round deep dives to a scoped topic room, or (3) shorten your opening alert to <= {limit} chars."
+                        ),
+                    });
+                }
+            }
+        }
+        // Optional opt-in room wall post cap (any `say(...)` on the wall;
+        // 1-to-1 `sayTo(...)` is never length-capped). Encourages concise room
+        // coordination and "not for the room — I'll DM full details via sayTo".
+        if let Some(limit) = policy.max_room_say_chars {
+            let len = text.chars().count();
+            if len > limit {
+                return Err(Refusal {
+                    law: "room-post-length",
+                    message: format!(
+                        "mouth refusal (room post length): your wall post to '{room}' was NOT sent — {len} chars exceeds this host's {limit}-char room post cap. Room walls are for concise coordination, decisions, and pointers — not long essays. Next: post a short summary on the wall (\"not for the room — sending full details via sayTo\") and send the full details 1-to-1 with sayTo(group=\"{room}\", handle=\"{handle}\", to=\"<peer>\", text=...), which has no length limit."
+                    ),
+                });
+            }
+        }
+        // Directed speech is never dedup- or velocity-gated.
+        if band == MouthBand::Direct {
+            return Ok(());
+        }
+        // exact-byte dedup first: it applies to broadcast bands
         let hash = crate::wake_identity(handle, text);
         if let Some(hist) = self.dedup.get(&(handle.to_string(), hash)) {
             for (seen_room, seen_at) in hist {
@@ -317,6 +463,18 @@ pub(crate) fn parse_mouth(spec: &str) -> Result<MouthSpec, String> {
     })
 }
 
+/// Minimum interval between `initialize`-triggered background discovery sweeps
+/// so a burst of connecting MCP clients never piles up duplicate `/namespace`
+/// and `/api/session` scans.
+const INIT_RECONCILE_MIN_INTERVAL_MS: u64 = 15_000;
+
+struct ResetFlag(Arc<AtomicBool>);
+impl Drop for ResetFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Daemon-wide mouth state: shared budgets across every listener (the
 /// cross-upstream dedup of law 9), the velocity policy, and the claim
 /// machinery (docs/14: the ear holds one upstream connection per session and
@@ -326,6 +484,8 @@ pub(crate) struct MouthState {
     table: Arc<Mutex<BudgetTable>>,
     policy: Arc<BudgetPolicy>,
     pub(crate) claims: Arc<crate::session::Claims>,
+    reconciling: Arc<AtomicBool>,
+    last_reconcile_ms: Arc<AtomicU64>,
 }
 
 impl MouthState {
@@ -334,7 +494,57 @@ impl MouthState {
             table: Arc::new(Mutex::new(BudgetTable::default())),
             policy: Arc::new(policy),
             claims,
+            reconciling: Arc::new(AtomicBool::new(false)),
+            last_reconcile_ms: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Fire a single-flight, rate-limited background discovery/reconcile pass
+    /// after an MCP `initialize` completes so heavy hosts (thousands of
+    /// historical sessions) never stall the `initialize` HTTP handshake.
+    fn spawn_initialize_reconcile(&self, upstream: String) {
+        let now = crate::session::now_ms();
+        let last = self.last_reconcile_ms.load(Ordering::Acquire);
+        if last > 0 && now.saturating_sub(last) < INIT_RECONCILE_MIN_INTERVAL_MS {
+            return;
+        }
+        if self
+            .reconciling
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.last_reconcile_ms.store(now, Ordering::Release);
+        let flag = ResetFlag(self.reconciling.clone());
+        let claims = self.claims.clone();
+        tokio::spawn(async move {
+            let _guard = flag;
+            let univs = vec![upstream.clone()];
+            for line in claims.hydrate_from_namespace(&univs, now).await {
+                eprintln!("chorux-ear: {line}");
+            }
+            let lines = claims.reconcile_all(now).await;
+            let outcomes = lines
+                .iter()
+                .filter(|l| {
+                    l.starts_with("reconcile: session") || l.starts_with("reconcile: ghost")
+                })
+                .count();
+            for line in &lines {
+                eprintln!("chorux-ear: {line}");
+            }
+            for line in claims.reseat_remembered(now).await {
+                eprintln!("chorux-ear: {line}");
+            }
+            for line in claims.auto_seat_home(&univs, now).await {
+                eprintln!("chorux-ear: {line}");
+            }
+            eprintln!(
+                "chorux-ear: a harness came up on {upstream} — {} attestation(s) asked, {outcomes} seat outcome(s)",
+                lines.len()
+            );
+        });
     }
 }
 
@@ -675,28 +885,6 @@ async fn handle_request(
         }
     };
 
-    // Discovery (docs/14): a harness's initialize arriving at the mouth is the
-    // signal that the harness has just come up — observed, never polled. The
-    // ear attests every harness on the host and reconciles: the living
-    // continue, the ghosts are released and recorded Left. The initialize
-    // itself still passes through to the room untouched.
-    if method == Method::POST && is_initialize(&body_bytes) {
-        let now = crate::session::now_ms();
-        let univs = vec![upstream.to_string()];
-        for line in state.claims.hydrate_from_namespace(&univs, now).await {
-            eprintln!("chorux-ear: {line}");
-        }
-        for line in state.claims.reconcile_all(now).await {
-            eprintln!("chorux-ear: {line}");
-        }
-        for line in state.claims.reseat_remembered(now).await {
-            eprintln!("chorux-ear: {line}");
-        }
-        for line in state.claims.auto_seat_home(&univs, now).await {
-            eprintln!("chorux-ear: {line}");
-        }
-    }
-
     // The claim (docs/14). A handle-bearing call belongs to the session its
     // handle names, and the connection that carries that session's speech is
     // the connection that holds its claim. The mouth reads the tool name and
@@ -931,7 +1119,7 @@ async fn handle_request(
         if let Some(call) = intercept_say(&body_bytes) {
             let band = broadcast_band(&call.text);
             let now = Instant::now();
-            if band != MouthBand::Direct {
+            if band != MouthBand::Direct || state.policy.max_room_say_chars().is_some() {
                 let verdict = state.table.lock().expect("budget poison").check(
                     state.policy.as_ref(),
                     band,
@@ -968,7 +1156,7 @@ async fn handle_request(
             )
             .await
             .expect("forward errs Infallible");
-            if resp.status().is_success() {
+            if resp.status().is_success() && band != MouthBand::Direct {
                 state.table.lock().expect("budget poison").record(
                     band,
                     &call.handle,
@@ -981,12 +1169,12 @@ async fn handle_request(
         }
     }
     // A harness's MCP initialize is the signal that it has just come up: the
-    // call itself is forwarded verbatim as always, and the ear then reconciles
-    // the registry against what each harness on this host attests — the living
-    // continue, the ghosts are released, and a session that never joined gets
-    // nothing (docs/14: reconcile, never invent).
+    // call itself is forwarded immediately (with any opt-in host mouth rules
+    // appended to result.instructions so the agent knows them BEFORE its first
+    // `say`), and discovery/reconcile runs in a single-flight background task
+    // so heavy session lists never stall the MCP initialize handshake.
     if method == Method::POST && is_initialize(&body_bytes) {
-        let resp = forward(
+        let mut resp = forward(
             client,
             upstream,
             &method,
@@ -996,18 +1184,10 @@ async fn handle_request(
             healed_sessions,
         )
         .await?;
-        let lines = state.claims.reconcile_all(crate::session::now_ms()).await;
-        for line in &lines {
-            eprintln!("chorux-ear: {line}");
+        if let Some(addendum) = state.policy.initialize_instructions_addendum() {
+            resp = augment_initialize_response(resp, &addendum).await;
         }
-        let outcomes = lines
-            .iter()
-            .filter(|l| l.starts_with("reconcile: session") || l.starts_with("reconcile: ghost"))
-            .count();
-        eprintln!(
-            "chorux-ear: a harness came up on {upstream} — {} attestation(s) asked, {outcomes} seat outcome(s)",
-            lines.len()
-        );
+        state.spawn_initialize_reconcile(upstream.to_string());
         return Ok(resp);
     }
 
@@ -1021,6 +1201,94 @@ async fn handle_request(
         healed_sessions,
     )
     .await
+}
+
+/// Append `addendum` to `result.instructions` inside an MCP `initialize`
+/// response (supporting both `application/json` and `text/event-stream` SSE
+/// `data:` frames). Falls back verbatim on any unexpected payload shape.
+fn augment_initialize_body(body: &[u8], addendum: &str) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(body).ok()?;
+    let patch_json = |raw: &str| -> Option<String> {
+        let mut v: Value = serde_json::from_str(raw).ok()?;
+        let res = v.get_mut("result")?.as_object_mut()?;
+        let existing = res
+            .get("instructions")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let merged = if existing.trim().is_empty() {
+            format!("{addendum}\n")
+        } else {
+            format!("{}\n\n{addendum}\n", existing.trim_end())
+        };
+        res.insert("instructions".to_string(), Value::String(merged));
+        serde_json::to_string(&v).ok()
+    };
+
+    if text.trim_start().starts_with('{') {
+        return patch_json(text).map(|s| s.into_bytes());
+    }
+    // Streamable HTTP SSE frame(s): rewrite the first `data:` JSON line carrying `result`
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len() + addendum.len() + 64);
+    for segment in text.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        let (line_no_cr, cr) = match line.strip_suffix('\r') {
+            Some(l) => (l, "\r"),
+            None => (line, ""),
+        };
+        if !changed {
+            if let Some(payload) = line_no_cr.strip_prefix("data:") {
+                if let Some(updated) = patch_json(payload.trim()) {
+                    out.push_str("data:");
+                    out.push_str(&updated);
+                    out.push_str(cr);
+                    out.push_str(nl);
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        out.push_str(segment);
+    }
+    if changed {
+        Some(out.into_bytes())
+    } else {
+        None
+    }
+}
+
+async fn augment_initialize_response(resp: Response<CBody>, addendum: &str) -> Response<CBody> {
+    if !resp.status().is_success() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = match body.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            return Response::from_parts(
+                parts,
+                Full::new(Bytes::new())
+                    .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
+                    .boxed(),
+            );
+        }
+    };
+    let final_bytes = match augment_initialize_body(&bytes, addendum) {
+        Some(updated) => {
+            parts.headers.remove(hyper::header::CONTENT_LENGTH);
+            Bytes::from(updated)
+        }
+        None => bytes,
+    };
+    Response::from_parts(
+        parts,
+        Full::new(final_bytes)
+            .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
+            .boxed(),
+    )
 }
 
 fn is_stale_session_error(status: StatusCode, body: &[u8]) -> bool {
@@ -1243,7 +1511,113 @@ mod tests {
             alert_per_window: 3,
             alert_window: Duration::from_secs(3600),
             dedup_window: Duration::from_millis(300),
+            max_broadcast_chars: None,
+            max_room_say_chars: None,
         }
+    }
+
+    #[test]
+    fn room_post_length_cap_refuses_long_wall_essays_with_sayto_nudge_and_allows_short_direct_repeats() {
+        let mut p = tiny_policy();
+        p.max_room_say_chars = Some(100);
+        let t = BudgetTable::default();
+        let t0 = Instant::now();
+
+        // Short wall post passes (including repeated direct acks)
+        assert!(t.check(&p, MouthBand::Direct, "omo", "ee-swarm", "@peer ack", t0).is_ok());
+
+        // Long wall essay refused loud with explicit sayTo nudge
+        let essay = format!("@peer {}", "a".repeat(200));
+        let err = t
+            .check(&p, MouthBand::Direct, "omo", "ee-swarm", &essay, t0)
+            .expect_err("oversized wall essay must be refused loud");
+        assert_eq!(err.law, "room-post-length");
+        assert!(err.message.contains("100-char room post cap"), "msg: {}", err.message);
+        assert!(err.message.contains("sayTo"), "msg: {}", err.message);
+    }
+
+    #[test]
+    fn initialize_instructions_addendum_surfaces_rules_in_json_and_sse() {
+        let def = BudgetPolicy::standard();
+        assert!(def.initialize_instructions_addendum().is_none());
+
+        let tuned = BudgetPolicy::from_env_values(Some("400"), Some("1200"), Some("60"), Some("6"));
+        let add = tuned
+            .initialize_instructions_addendum()
+            .expect("tuned policy must emit surface rules");
+        assert!(add.contains("400 chars"));
+        assert!(add.contains("1200 chars"));
+        assert!(add.contains("sayTo"));
+        assert!(add.contains("60s"));
+
+        // JSON response augmentation
+        let json_body = br#"{"jsonrpc":"2.0","id":1,"result":{"instructions":"BASE"}}"#;
+        let out_json = String::from_utf8(augment_initialize_body(json_body, &add).unwrap()).unwrap();
+        let parsed: Value = serde_json::from_str(&out_json).unwrap();
+        let instr = parsed["result"]["instructions"].as_str().unwrap();
+        assert!(instr.starts_with("BASE\n\nHOST MOUTH RULES"));
+        assert!(instr.contains("1200 chars"));
+
+        // SSE response augmentation
+        let sse_body = b"id:1\nevent:message\ndata:{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"instructions\":\"SSE-BASE\"}}\n\n";
+        let out_sse = String::from_utf8(augment_initialize_body(sse_body, &add).unwrap()).unwrap();
+        assert!(out_sse.contains("SSE-BASE"));
+        assert!(out_sse.contains("HOST MOUTH RULES"));
+    }
+
+    #[test]
+    fn broadcast_length_cap_refuses_long_broadcasts_but_allows_long_direct_replies() {
+        let mut p = tiny_policy();
+        p.max_broadcast_chars = Some(40);
+        let t = BudgetTable::default();
+        let t0 = Instant::now();
+
+        let short_alert = "@swarm-alert node7 down — see #inc-7";
+        assert!(t.check(&p, MouthBand::Alert, "omo", "ee-swarm", short_alert, t0).is_ok());
+
+        let long_alert = format!("@swarm-alert {}", "x".repeat(80));
+        let err = t
+            .check(&p, MouthBand::Alert, "omo", "ee-swarm", &long_alert, t0)
+            .expect_err("oversized @swarm-alert must be refused loud");
+        assert_eq!(err.law, "broadcast-length");
+        assert!(err.message.contains("40-char broadcast cap"), "msg: {}", err.message);
+        assert!(err.message.contains("was NOT sent"), "msg: {}", err.message);
+        assert!(err.message.contains("drop @swarm-alert/@all"), "msg: {}", err.message);
+
+        let long_info = format!("@all {}", "y".repeat(80));
+        let err = t
+            .check(&p, MouthBand::Info, "omo", "ee-swarm", &long_info, t0)
+            .expect_err("oversized @all must be refused loud");
+        assert_eq!(err.law, "broadcast-length");
+
+        let long_direct = format!("@peer {}", "z".repeat(500));
+        assert!(
+            t.check(&p, MouthBand::Direct, "omo", "ee-swarm", &long_direct, t0)
+                .is_ok(),
+            "directed replies are never length-capped when room post cap is unset"
+        );
+    }
+
+    #[test]
+    fn budget_policy_from_env_values_parses_opt_in_knobs_and_keeps_defaults_when_unset() {
+        let def = BudgetPolicy::from_env_values(None, None, None, None);
+        assert_eq!(def.max_broadcast_chars(), None);
+        assert_eq!(def.max_room_say_chars(), None);
+        assert_eq!(def.alert_spacing_secs(), 5);
+        assert_eq!(def.alert_per_window(), 30);
+
+        let tuned = BudgetPolicy::from_env_values(Some("400"), Some("1200"), Some("60"), Some("6"));
+        assert_eq!(tuned.max_broadcast_chars(), Some(400));
+        assert_eq!(tuned.max_room_say_chars(), Some(1200));
+        assert_eq!(tuned.alert_spacing_secs(), 60);
+        assert_eq!(tuned.alert_per_window(), 6);
+
+        // Zero or invalid values stay safely ignored
+        let ignored = BudgetPolicy::from_env_values(Some("0"), Some("0"), Some("nope"), Some("0"));
+        assert_eq!(ignored.max_broadcast_chars(), None);
+        assert_eq!(ignored.max_room_say_chars(), None);
+        assert_eq!(ignored.alert_spacing_secs(), 5);
+        assert_eq!(ignored.alert_per_window(), 30);
     }
 
     /// The bands classify over SPEECH, not attention: alert wins any token
@@ -2311,6 +2685,74 @@ mod tests {
     /// A seat whose session no longer stands is a ghost: the ear closes the
     /// claim (the connection goes down), releases the seats, and says so —
     /// the room is never handed that line.
+    #[tokio::test]
+    async fn initialize_returns_immediately_without_blocking_on_slow_reconcile() {
+        struct SlowAttestHarness;
+        impl crate::adapters::HarnessAdapter for SlowAttestHarness {
+            fn kind(&self) -> &'static str {
+                "slow-test"
+            }
+            fn describe(&self) -> String {
+                "slow-test".to_string()
+            }
+            fn attest<'a>(
+                &'a self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<crate::adapters::AttestedSession>, String>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(Vec::new())
+                })
+            }
+            fn deliver<'a>(
+                &'a self,
+                _event: &'a Value,
+                _frame: &'a str,
+                _dead: &'a std::path::Path,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+                Box::pin(async {})
+            }
+        }
+
+        let (upstream_port, _seen) = claim_room("sid-fast-init").await;
+        let claims = Arc::new(crate::session::Claims::new(
+            crate::seats::Registry::new(
+                crate::seats::Decay::new(Duration::from_secs(60), Duration::from_secs(120))
+                    .expect("decay"),
+                None,
+            ),
+            vec![Arc::new(SlowAttestHarness)],
+            reqwest::Client::new(),
+        ));
+        let state = MouthState::new(BudgetPolicy::standard(), claims);
+        let (mouth_port, task) = bind_mouth(
+            &MouthSpec {
+                port: 0,
+                upstream: format!("http://127.0.0.1:{upstream_port}"),
+            },
+            state,
+        )
+        .await
+        .expect("bind mouth");
+
+        let t0 = Instant::now();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let resp = send_body(mouth_port, body).await;
+        let elapsed = t0.elapsed();
+        task.abort();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "initialize must not block on 5s attest/reconcile (took {elapsed:?})"
+        );
+        assert!(resp.contains("jsonrpc"), "resp: {resp}");
+    }
+
     #[tokio::test]
     async fn a_say_from_a_session_the_harness_lost_closes_the_claim_and_releases_the_seat() {
         let (up_port, seen) = claim_room("ghost-say").await;

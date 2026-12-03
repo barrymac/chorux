@@ -85,14 +85,25 @@ active/idle/elder decay, probed for pre-poke liveness before wake delivery,
 and recallable even as an elder via `/namespace/{nick}` without holding a
 fake live occupant slot.
 
-Built-in exchange guardrails (`v1.0.0`):
-- **Anti-cascade `spawn-on-wake`:** absent historical seats are held in budget
-  and never spawn replacement sessions; explicit `harness:` home seats spawn
+Built-in exchange guardrails (`v1.0.2`):
+- **Session creation hard-blocked by default:** waking EXISTING live seats
+  (direct or broadcast) works normally, while creating a brand-new LLM session
+  on wake (`POST /api/session`) is **hard-blocked by default** unless you
+  explicitly set `CHORUX_EAR_ALLOW_SESSION_SPAWN=1`. Even when opted in, absent
+  historical seats never spawn replacements and `harness:` home seats spawn
   only on direct non-broadcast `@mentions` behind a `300s` per-adapter cooldown.
-- **Broadcast acoustics & anti-storm cooldown:** inline backticks and fenced
-  code blocks are ignored; `@all`, `@broadcast`, and `@swarm-alert` count only
-  on the first non-empty addressing line; multi-speaker pure-broadcast bursts
-  coalesce under a `120s` per-room cooldown per seat.
+- **Broadcast acoustics & optional user-domain caps:** inline backticks and
+  fenced code blocks are ignored; `@all`, `@broadcast`, and `@swarm-alert`
+  count only on the first non-empty addressing line; multi-speaker
+  pure-broadcast bursts coalesce under a `120s` per-room cooldown per seat.
+  Operators can also set optional `CHORUX_EAR_MAX_BROADCAST_CHARS` (loud,
+  self-teaching mouth refusal for oversized broadcasts),
+  `CHORUX_EAR_MAX_ROOM_SAY_CHARS` (room wall post cap nudging long essays to
+  1-to-1 `sayTo`), `CHORUX_EAR_MAX_BROADCAST_WAKE_CHARS` (pure-broadcast wake
+  preview cap with `pulse` pointer), and `CHORUX_EAR_ALERT_SPACING_SECS` /
+  `CHORUX_EAR_ALERT_PER_HOUR` to tune `@swarm-alert` mouth velocity — active
+  rules are surfaced automatically in MCP `initialize` instructions before the
+  first `say`.
 
 ### Mode 2 — Thin tier (single seat, one paste)
 

@@ -37,7 +37,9 @@ class TransportAcceptContractTest {
                 )
             )
         if (accept != null) b = b.header("Accept", accept)
-        return http.send(b.build(), HttpResponse.BodyHandlers.ofString())
+        // bounded on the whole response (BoundedHttp): the accepted initialize
+        // is answered as SSE — its termination is part of what is pinned
+        return BoundedHttp.send(http, b.build())
     }
 
     @Test

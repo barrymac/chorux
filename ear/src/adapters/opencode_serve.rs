@@ -50,6 +50,9 @@ pub struct OpencodeServe {
     /// The serve password, read from the standard env at build time
     /// (never stored, never logged, never self-seeded)
     password: String,
+    /// Session creation (`POST /api/session`) is HARD-BLOCKED by default
+    /// unless explicitly enabled via `CHORUX_EAR_ALLOW_SESSION_SPAWN=1`.
+    allow_session_spawn: bool,
 }
 
 /// Build from the adapter arg string: `opencode-serve:<base-url>|<session-title>`
@@ -99,6 +102,7 @@ pub fn build(arg: &str) -> Result<Box<dyn HarnessAdapter>, String> {
         base,
         session_title,
         password,
+        allow_session_spawn: super::session_spawn_enabled(),
     }))
 }
 
@@ -313,8 +317,18 @@ impl OpencodeServe {
         Ok(None)
     }
 
-    /// POST /api/session — create a session with the title
+    /// POST /api/session — create a session with the title.
+    ///
+    /// Hard-blocked by default unless `CHORUX_EAR_ALLOW_SESSION_SPAWN=1` was
+    /// explicitly set in the environment: waking existing live seats is always
+    /// permitted, but creating new LLM sessions on wake is refused by default.
     async fn create_session(&self, title: &str) -> Result<String, String> {
+        if !self.allow_session_spawn {
+            return Err(format!(
+                "session creation on wake is hard-blocked by default (set {}=1 to opt in)",
+                super::ALLOW_SESSION_SPAWN_ENV
+            ));
+        }
         let (host, port, base_path) = self.parse_url()?;
         let path = format!("{}/api/session", base_path);
         let create_body = serde_json::json!({
@@ -715,6 +729,7 @@ mod tests {
             base: "http://127.0.0.1:4096".to_string(),
             session_title: Some("t".to_string()),
             password: "x".to_string(),
+            allow_session_spawn: false,
         };
         let (host, port, path) = a.parse_url().unwrap();
         assert_eq!(host, "127.0.0.1");
@@ -728,6 +743,7 @@ mod tests {
             base: "http://localhost:8080/api".to_string(),
             session_title: Some("t".to_string()),
             password: "x".to_string(),
+            allow_session_spawn: false,
         };
         let (host, port, path) = a.parse_url().unwrap();
         assert_eq!(host, "localhost");
@@ -741,6 +757,7 @@ mod tests {
             base: "http://localhost".to_string(),
             session_title: Some("t".to_string()),
             password: "x".to_string(),
+            allow_session_spawn: false,
         };
         let (_, port, _) = a.parse_url().unwrap();
         assert_eq!(port, 4096, "default port is the opencode serve standard");
@@ -846,6 +863,16 @@ mod tests {
             base: base.to_string(),
             session_title: None,
             password: "test-pw".to_string(),
+            allow_session_spawn: false,
+        }
+    }
+
+    fn adapter_at_with_spawn(base: &str, allow: bool) -> OpencodeServe {
+        OpencodeServe {
+            base: base.to_string(),
+            session_title: None,
+            password: "test-pw".to_string(),
+            allow_session_spawn: allow,
         }
     }
 
@@ -1046,6 +1073,7 @@ mod tests {
             base,
             session_title: Some("lane-omo".to_string()),
             password: "test-pw".to_string(),
+            allow_session_spawn: false,
         };
         let event = json!({"handle": "vip", "text": "ping"});
         a.deliver(&event, "room line from vip: ping", &dead).await;
@@ -1166,8 +1194,75 @@ mod tests {
         assert!(err.contains("no HTTP body"), "err: {err}");
     }
 
+    #[test]
+    fn allow_session_spawn_env_parser_defaults_off() {
+        use crate::adapters::parse_allow_session_spawn;
+        assert!(!parse_allow_session_spawn(None));
+        assert!(!parse_allow_session_spawn(Some("")));
+        assert!(!parse_allow_session_spawn(Some("0")));
+        assert!(!parse_allow_session_spawn(Some("false")));
+        assert!(!parse_allow_session_spawn(Some("no")));
+        assert!(parse_allow_session_spawn(Some("1")));
+        assert!(parse_allow_session_spawn(Some("true")));
+        assert!(parse_allow_session_spawn(Some("TRUE")));
+        assert!(parse_allow_session_spawn(Some(" yes ")));
+    }
+
     #[tokio::test]
-    async fn spawn_and_deliver_creates_session_and_posts_prompt() {
+    async fn spawn_and_deliver_is_hard_blocked_by_default_without_opt_in() {
+        let (base, seen) = stub_serve(vec![concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            "{\"data\":{\"id\":\"ses_must_never_be_created\"}}"
+        )])
+        .await;
+        let (dir, dead) = dlq_path("spawn-blocked-default");
+        let err = adapter_at(&base)
+            .spawn_and_deliver("chorux:home:worker", "room line from lead: @worker wake", &dead)
+            .await
+            .expect_err("spawn_and_deliver must refuse by default");
+        assert!(
+            err.contains("CHORUX_EAR_ALLOW_SESSION_SPAWN"),
+            "refusal must name opt-in env var: {err}"
+        );
+        let reqs = seen.lock().unwrap().clone();
+        assert!(
+            reqs.is_empty(),
+            "zero HTTP requests (no POST /api/session) when hard-blocked: {reqs:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn deliver_by_title_refuses_create_by_default_when_session_missing() {
+        let (base, seen) = stub_serve(vec![
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                "{\"data\":[]}"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                "{\"data\":{\"id\":\"ses_must_never_be_created\"}}"
+            ),
+        ])
+        .await;
+        let (dir, dead) = dlq_path("title-create-blocked");
+        let a = OpencodeServe {
+            base,
+            session_title: Some("chorux:dev:worker".to_string()),
+            password: "test-pw".to_string(),
+            allow_session_spawn: false,
+        };
+        let event = json!({"handle": "vip", "text": "ping"});
+        a.deliver(&event, "room line from vip: ping", &dead).await;
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs, vec!["GET /api/session HTTP/1.1"], "must list only and never POST /api/session: {reqs:?}");
+        let dlq = std::fs::read_to_string(&dead).expect("refusal must dead-letter loudly");
+        assert!(dlq.contains("CHORUX_EAR_ALLOW_SESSION_SPAWN"), "dlq: {dlq}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn spawn_and_deliver_creates_session_and_posts_prompt_when_opted_in() {
         let (base, seen) = stub_serve(vec![
             concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
@@ -1180,10 +1275,10 @@ mod tests {
         ])
         .await;
         let (dir, dead) = dlq_path("spawn-deliver-ok");
-        let sid = adapter_at(&base)
+        let sid = adapter_at_with_spawn(&base, true)
             .spawn_and_deliver("chorux:home:worker", "room line from lead: @worker wake", &dead)
             .await
-            .expect("spawn_and_deliver must create and prompt");
+            .expect("spawn_and_deliver must create and prompt when explicitly opted in");
         assert_eq!(sid, "ses_spawned_1");
         let reqs = seen.lock().unwrap().clone();
         assert_eq!(reqs.len(), 2, "create then prompt: {reqs:?}");
