@@ -105,7 +105,38 @@ pub async fn consult(adapter: &dyn HarnessAdapter, session_id: &str) -> Liveness
                 adapter.kind()
             ),
         },
-        Ok(Ok(sessions)) => judge(&sessions, session_id, adapter.kind()),
+        Ok(Ok(sessions)) => {
+            let verdict = judge(&sessions, session_id, adapter.kind());
+            let wanted = session_id.trim();
+            if matches!(verdict, Liveness::Absent { .. }) && !wanted.is_empty() {
+                // Bounded session lists (e.g. OpenCode v2 /api/session pagination)
+                // can omit older live sessions on busy pods. Verify O(1) directly
+                // before holding a wake as Absent.
+                match tokio::time::timeout(CONSULT_TIMEOUT, adapter.session_exists(wanted)).await {
+                    Ok(Some(Ok(true))) => return Liveness::Live,
+                    Ok(Some(Ok(false))) => return verdict,
+                    Ok(Some(Err(reason))) => {
+                        return Liveness::Unknown {
+                            reason: format!(
+                                "adapter '{}' direct session check failed ({reason}) — the poke proceeds verbatim",
+                                adapter.kind()
+                            ),
+                        };
+                    }
+                    Err(_) => {
+                        return Liveness::Unknown {
+                            reason: format!(
+                                "adapter '{}' did not answer direct session check within {}s — the poke proceeds verbatim",
+                                adapter.kind(),
+                                CONSULT_TIMEOUT.as_secs()
+                            ),
+                        };
+                    }
+                    Ok(None) => return verdict,
+                }
+            }
+            verdict
+        }
     }
 }
 

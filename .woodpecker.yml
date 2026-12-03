@@ -112,7 +112,8 @@ steps:
   # lookup/create + per-asset idempotent attach — the pre-DAG two-step
   # shape raced on concurrent release creates and needed a sequencing hack.
   verify:
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
+    depends_on: []
     when:
       # every event except tag: the tag pipeline runs its own suite leg
       # (release-verify) on the exact tree before publication — this leg
@@ -131,7 +132,7 @@ steps:
       - |
         mkdir -p .ci
         set -eu
-        apt-get update -qq && apt-get install -y -qq python3 >/dev/null
+        command -v python3 >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq python3 >/dev/null; }
         set +e
         python3 -m unittest ci/dialogue_oracle_test.py ci/real_agent_dialogue_runner_test.py > .ci/dialogue-tests.log 2>&1
         DIALOGUE_RC=$?
@@ -214,7 +215,7 @@ steps:
   # gradle users are verify, this step, and duplex-e2e's bootRun — sequenced
   # so no two ever overlap.
   daemon-jar:
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     depends_on: [verify]
     when:
       - event: push
@@ -247,7 +248,7 @@ steps:
   # pull_request as well as push: the DAG's heavy legs are push-only, and
   # this is the leg that proves the hearing half on a PR.
   duplex-e2e:
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     # The file-hash lock law's missing leg: this leg and seat-identity-e2e both
     # fork a gradle bootRun and run CONCURRENTLY (both gate on daemon-jar, neither
     # on each other) — two gradle builds on one workspace collide on the shared
@@ -289,7 +290,7 @@ steps:
     commands:
       - |
         set -euo pipefail
-        apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+        command -v curl >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null; }
         [ -x .ci/ear ] || { echo "::error::.ci/ear missing — ear-build left no artifact in the shared workspace"; exit 1; }
         echo "duplex-e2e: seating ear-build's artifact ($(wc -c < .ci/ear) bytes) | java $(java -version 2>&1 | head -1)"
         DUPLEX_EAR=.ci/ear bash ci/duplex-e2e.sh
@@ -301,7 +302,7 @@ steps:
   # machine verdict (the same harness shape: daemon + ear + MCP sessions,
   # every assertion a wait on an emitted event).
   seat-identity-e2e:
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     # Same file-hash lock law as duplex-e2e's env: a per-leg project cache dir,
     # so the two concurrent gradle bootRuns never contend one fileHashes lock.
     environment:
@@ -327,7 +328,7 @@ steps:
     commands:
       - |
         set -euo pipefail
-        apt-get update -qq && apt-get install -y -qq curl ca-certificates jq >/dev/null
+        (command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1) || { apt-get update -qq && apt-get install -y -qq curl ca-certificates jq >/dev/null; }
         [ -x .ci/ear ] || { echo "::error::.ci/ear missing — ear-build left no artifact in the shared workspace"; exit 1; }
         echo "seat-identity-e2e: seating ear-build's artifact ($(wc -c < .ci/ear) bytes)"
         DUPLEX_EAR=.ci/ear bash ci/seat-identity-e2e.sh
@@ -340,7 +341,7 @@ steps:
   # loud by name on every door. Like duplex-e2e it runs on pull_request as
   # well — this is the leg that proves the routing on a PR.
   gateway-e2e:
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     # seats the artifacts ear-build and gateway-build already produced, and
     # the daemon jar daemon-jar already staged — the proof forks no gradle
     # of its own (the file-hash lock law; the duplex-e2e seating precedent)
@@ -365,7 +366,7 @@ steps:
     commands:
       - |
         set -euo pipefail
-        apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+        command -v curl >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null; }
         [ -x .ci/gateway ] || { echo "::error::.ci/gateway missing — gateway-build left no artifact in the shared workspace"; exit 1; }
         [ -x .ci/ear ] || { echo "::error::.ci/ear missing — ear-build left no artifact in the shared workspace"; exit 1; }
         echo "gateway-e2e: seating gateway-build's artifact ($(wc -c < .ci/gateway) bytes) + ear-build's ($(wc -c < .ci/ear) bytes) | java $(java -version 2>&1 | head -1)"
@@ -385,7 +386,7 @@ steps:
   # checkout refuses fast, before ten minutes of suite on the wrong
   # tree).
   release-verify:
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     depends_on: []
     when:
       - event: tag
@@ -448,7 +449,7 @@ steps:
     # the same executor release. The gate call and every kaniko invocation
     # are byte-for-byte the ones that ran before: only the tree they run in
     # changed, and only its interpreter.
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     # RELEASE INTEGRITY: publication lives in the TAG pipeline, never the
     # main-push pipeline. The engine cancels an active pipeline whenever a
     # new one of the same event and branch starts, and no queueing setting
@@ -531,7 +532,7 @@ steps:
   # the two publications are independent, and one failing must not hide the
   # other's result.
   image-build-push-paw:
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     depends_on: [release-verify]
     when:
       - event: tag
@@ -558,7 +559,7 @@ steps:
         bash ci/kaniko-run.sh paw .ci/kaniko-paw.log
 
   image-build-push-gateway:
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     depends_on: [release-verify]
     when:
       - event: tag
@@ -592,7 +593,7 @@ steps:
     # both trees (bash + git) are already proven in this pipeline. Pinned by
     # tag like every other image here; the public `eclipse-temurin` digest
     # the tag resolves to is the repo's established bash-bearing base.
-    image: gradle:9-jdk21
+    image: reg.coining.it/chorux-ci:jdk21-gradle-v1
     depends_on: [verify]
     when:
       - event: push
@@ -655,11 +656,10 @@ steps:
         echo "pushed tag v$VERSION"
 
   ear-build:
-    # Pinned base, not `rust:1`: the tag floats to the newest Debian the
-    # image tracks, and the base's glibc sets the released binary's floor.
-    # bullseye is the oldest base the rust images still publish — glibc 2.31,
-    # matching the GLIBC_BASELINE the build script enforces.
-    image: rust:1-bullseye
+    # Pre-baked on rust:1-bullseye (Debian 11 / glibc 2.31 floor) with
+    # stable rustc + musl + pre-compiled locked deps under /opt/cargo-target.
+    image: reg.coining.it/chorux-ci:rust-bullseye-v1
+    depends_on: []
     when:
       - event: push
         branch: main
@@ -690,7 +690,7 @@ steps:
   ear-build-musl:
     # pinned like ear-build (same base for all four legs; the musl artifact
     # is static, so its floor comes from musl, not from this image's glibc)
-    image: rust:1-bullseye
+    image: reg.coining.it/chorux-ci:rust-bullseye-v1
     # quota serialization (see the DAG header): chained to its own crate's
     # native build, never to an arbitrary group — the build wave is three
     # pods wide instead of six, and this leg starts as early as its own
@@ -719,7 +719,8 @@ steps:
       - bash ci/rust-build.sh ear musl
 
   bridge-build:
-    image: rust:1-bullseye
+    image: reg.coining.it/chorux-ci:rust-bullseye-v1
+    depends_on: []
     when:
       - event: push
         branch: main
@@ -741,7 +742,7 @@ steps:
       - bash ci/rust-build.sh bridge native
 
   bridge-build-musl:
-    image: rust:1-bullseye
+    image: reg.coining.it/chorux-ci:rust-bullseye-v1
     # quota serialization (see the DAG header): chained to its own crate's
     # native build — the build wave is three pods wide instead of six
     depends_on: [bridge-build]
@@ -766,7 +767,8 @@ steps:
       - bash ci/rust-build.sh bridge musl
 
   gateway-build:
-    image: rust:1-bullseye
+    image: reg.coining.it/chorux-ci:rust-bullseye-v1
+    depends_on: []
     # pinned like ear-build/bridge-build (same base for all rust legs; the
     # base's glibc sets the released binary's floor)
     when:
@@ -792,7 +794,7 @@ steps:
       - bash ci/rust-build.sh gateway native
 
   gateway-build-musl:
-    image: rust:1-bullseye
+    image: reg.coining.it/chorux-ci:rust-bullseye-v1
     # quota serialization (see the DAG header): chained to its own crate's
     # native build — the build wave is three pods wide instead of six
     depends_on: [gateway-build]
@@ -892,6 +894,7 @@ steps:
 
   security-scan:
     image: alpine:3.20
+    depends_on: []
     when:
       - event: [push, pull_request]
     # The verdict is ci/security-scan.sh's own exit status, re-raised under

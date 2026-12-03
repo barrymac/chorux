@@ -128,6 +128,20 @@ pub trait HarnessAdapter: Send + Sync {
         })
     }
 
+    /// Direct O(1) liveness check for ONE specific session id when the
+    /// bounded `attest()` list does not contain it (e.g. a busy OpenCode v2
+    /// serve whose session history exceeds the list page size). Returns:
+    /// - `None` if this adapter has no direct per-session lookup (default);
+    /// - `Some(Ok(true))` if the session is confirmed live;
+    /// - `Some(Ok(false))` if confirmed absent (HTTP 404);
+    /// - `Some(Err(reason))` if the direct check itself was indeterminate.
+    fn session_exists<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<Result<bool, String>>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
+
     /// Spawn a fresh session in this harness and immediately deliver the wake
     /// prompt to it (used when a connected harness's home seat or an absent
     /// session receives a wake so the harness never stays unwakeable).

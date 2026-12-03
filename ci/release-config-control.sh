@@ -203,6 +203,13 @@ check_interpreters() {
     img_of["$step"]="$img"
     l=" $(echo "$BASH_IMAGES" | sed 's/^ *//; s/ *$//') "
     case "$l" in *" $img "*) have="yes" ;; *) have="no" ;; esac
+    # Pre-baked repo CI images built from Dockerfile.ci / Dockerfile.ci-jvm
+    # (Debian-based rust:1-bullseye and gradle:9-jdk21) always ship bash,
+    # regardless of which private registry hosts them (public-repo law: no
+    # internal registry hostname is hardcoded in this script).
+    case "$img" in
+      */chorux-ci:rust-bullseye-*|*/chorux-ci:jdk21-gradle-*) have="yes" ;;
+    esac
     case " $(echo "$NO_BASH_IMAGES" | sed 's/^ *//; s/ *$//') " in
       *" $img "*) [ "$have" = "no" ] || fail "image lists contradict: $img is in BOTH the bash and the no-bash list" ;;
     esac
@@ -711,7 +718,7 @@ mutate_expect "dollar-brace sequence sneaks back (in a comment)" "dollar-brace s
 # proves the rule reads the body rather than the image name.
 restore_sh_only_tag_release() {
   sed -i '/^  tag-release:$/,/^  ear-build:$/ {
-    s/^    image: gradle:9-jdk21$/    image: alpine\/git:2.45.2/
+    s/^    image: .*/    image: alpine\/git:2.45.2/
     s@^        bash ci/release-gate.sh "\$CI_WORKSPACE"$@        bash ci/release-gate.sh "$CI_WORKSPACE"@
   }' "$1"
   grep -q '^        bash ci/release-gate.sh "\$CI_WORKSPACE"$' "$1"
@@ -723,13 +730,13 @@ mutate_expect "tag-release back on the bash-less git image" "ships no bash" \
 # An image nobody has classified is not silently good: the rule must refuse
 # to hand bash to an unproven image rather than trust its name.
 mutate_expect "bash step on an unclassified image" "not in the bash-image list" \
-  sed -i 's|^        bash ci/duplex-e2e.sh$|        set -eu\n        bash ci/duplex-e2e.sh|; s|^    image: gradle:9-jdk21$|    image: busybox:1.36|'
+  sed -i 's|^    image: .*/chorux-ci:jdk21-gradle-.*|    image: busybox:1.36|; s|^    image: gradle:9-jdk21$|    image: busybox:1.36|'
 
 # The scanning form the failure actually used: no `bash` word at all, the
 # script exec'd through its shebang. That is the same interpreter promise,
 # so it must trip the same rule.
 mutate_expect "bash invoked without the word (plain script exec)" "not in the bash-image list" \
-  sed -i 's|^        DUPLEX_EAR=.ci/ear bash ci/duplex-e2e.sh$|        DUPLEX_EAR=.ci/ear ci/duplex-e2e.sh|; s|^    image: gradle:9-jdk21$|    image: busybox:1.36|'
+  sed -i 's|^        DUPLEX_EAR=.ci/ear bash ci/duplex-e2e.sh$|        DUPLEX_EAR=.ci/ear ci/duplex-e2e.sh|; s|^    image: .*/chorux-ci:jdk21-gradle-.*|    image: busybox:1.36|; s|^    image: gradle:9-jdk21$|    image: busybox:1.36|'
 
 # The step stages kaniko out of an image it never runs. That image's
 # interpreter facts are still load-bearing, so an unregistered fetch must be

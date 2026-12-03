@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+#
+# Pre-baked Rust CI runner image for chorux (Debian bullseye / glibc 2.31 floor).
+#
+# Preserves the release glibc 2.31 baseline (rust:1-bullseye) while pre-installing:
+#   - current stable Rust toolchain (+ rustfmt, clippy, x86_64-unknown-linux-musl)
+#   - musl, musl-tools, ca-certificates, curl, jq
+#   - pre-fetched & pre-compiled locked release + test dependencies for all three
+#     crates (ear, gateway, bridge) across both native (glibc) and static musl
+#     targets under /opt/cargo-target/<crate>-<target>
+#
+# Re-bake only when ear/Cargo.lock, gateway/Cargo.lock, bridge/Cargo.lock, or
+# the Rust toolchain changes (bump image tag v1 -> v2).
+
+FROM rust:1-bullseye
+
+# 1. System tools + musl cross-compilation toolchain + current stable rustc
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends musl musl-tools \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup toolchain install stable --profile minimal --no-self-update \
+ && rustup default stable \
+ && rustup component add rustfmt clippy \
+ && rustup target add x86_64-unknown-linux-musl
+
+ENV CC_x86_64_unknown_linux_musl=musl-gcc \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=gcc
+
+# 2. Pre-fetch & pre-compile all locked dependencies for ear, gateway, and bridge
+#    into per-crate/per-target caches under /opt/cargo-target.
+WORKDIR /tmp/ci-warmup
+COPY ear/Cargo.toml ear/Cargo.lock ear/build.rs ear/
+COPY gateway/Cargo.toml gateway/Cargo.lock gateway/build.rs gateway/
+COPY bridge/Cargo.toml bridge/Cargo.lock bridge/
+
+RUN set -eu; \
+    mkdir -p ear/src gateway/src bridge/src; \
+    printf 'fn main() {}\n' > ear/src/main.rs; \
+    printf 'fn main() {}\n' > gateway/src/main.rs; \
+    printf 'fn main() {}\n' > bridge/src/main.rs; \
+    export CHORUX_BUILD_VERSION=0.0.0; \
+    for crate in ear gateway bridge; do \
+      CARGO_TARGET_DIR="/opt/cargo-target/${crate}-native" \
+        cargo build --release --locked --manifest-path "${crate}/Cargo.toml"; \
+      CARGO_TARGET_DIR="/opt/cargo-target/${crate}-native" \
+        cargo test --release --no-run --locked --manifest-path "${crate}/Cargo.toml"; \
+      CARGO_TARGET_DIR="/opt/cargo-target/${crate}-musl" \
+        cargo build --release --target x86_64-unknown-linux-musl --locked --manifest-path "${crate}/Cargo.toml"; \
+    done; \
+    rm -rf /tmp/ci-warmup
+
+WORKDIR /

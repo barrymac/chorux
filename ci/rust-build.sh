@@ -77,12 +77,31 @@ mkdir -p .ci
   # into the past. Falls back to the image's own toolchain, loudly, if the
   # fetch fails.
   TC=""
-  if rustup toolchain install stable --profile minimal --no-self-update >/dev/null 2>&1; then
+  if rustup toolchain list 2>/dev/null | grep -q '^stable-'; then
+    TC="+stable"
+    echo "toolchain: pre-baked stable on the pinned base — $(rustc $TC --version 2>&1)"
+  elif rustup toolchain install stable --profile minimal --no-self-update >/dev/null 2>&1; then
     TC="+stable"
     echo "toolchain: current stable on the pinned base — $(rustc $TC --version 2>&1)"
   else
     echo "::warning::could not fetch current stable on this base; building with the image's own $(rustc --version 2>&1)"
   fi
+
+  # Use pre-baked dependency target cache when running inside Dockerfile.ci
+  # (each container has its own writable overlay on /opt/cargo-target, so
+  # concurrent pods never share a target lock). Fall back cleanly on stock images.
+  if [ -d "/opt/cargo-target/${CRATE}-${TARGET}" ]; then
+    export CARGO_TARGET_DIR="/opt/cargo-target/${CRATE}-${TARGET}"
+    echo "cargo cache: using pre-baked $CARGO_TARGET_DIR"
+  elif [ "$TARGET" = "musl" ]; then
+    export CARGO_TARGET_DIR="$PWD/$CRATE/target-musl"
+  else
+    export CARGO_TARGET_DIR="$PWD/$CRATE/target"
+  fi
+  # Always refresh crate root mtime so Cargo never treats a git-checkout file
+  # as older than the pre-baked stub artifact.
+  [ -f "$CRATE/src/main.rs" ] && touch "$CRATE/src/main.rs"
+  [ -f "$CRATE/src/lib.rs" ] && touch "$CRATE/src/lib.rs"
 
   # Budgets are generous and the kills are LOUD. A cold-cache release build of
   # this crate's dependency tree (tokio + rustls) runs for minutes on a busy
@@ -102,21 +121,21 @@ mkdir -p .ci
       "${TO[@]}" 1200 cargo $TC test --release --manifest-path "$CRATE/Cargo.toml"
       echo "cargo test finished, build+test ${SECONDS}s total"
     fi
-    cp "$CRATE/target/release/chorux-$CRATE" ".ci/$ASSET"
+    cp "$CARGO_TARGET_DIR/release/chorux-$CRATE" ".ci/$ASSET"
   else
-    apt-get update -qq && apt-get install -y -qq musl musl-tools >/dev/null
-    rustup $TC target add x86_64-unknown-linux-musl
+    command -v musl-gcc >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq musl musl-tools >/dev/null; }
+    rustup $TC target list --installed 2>/dev/null | grep -qx x86_64-unknown-linux-musl \
+      || rustup $TC target add x86_64-unknown-linux-musl
     export CC_x86_64_unknown_linux_musl=musl-gcc
     # gcc, not musl-gcc, as the LINKER: rustc's musl sysroot supplies the
     # startup objects; musl-gcc as linker driver produces a PIE that crashes
     # in _start_c before main (reproduced on the workstation with a hello
     # world). gcc links the same objects into a static-PIE that runs.
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=gcc
-    export CARGO_TARGET_DIR="$PWD/$CRATE/target-musl"
     T0=$SECONDS
     "${TO[@]}" 2400 cargo $TC build --release --target x86_64-unknown-linux-musl --manifest-path "$CRATE/Cargo.toml"
     echo "cargo musl build finished in $((SECONDS - T0))s (budget 2400s)"
-    cp "$CRATE/target-musl/x86_64-unknown-linux-musl/release/chorux-$CRATE" ".ci/$ASSET"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/chorux-$CRATE" ".ci/$ASSET"
   fi
   set +e
   SMOKE=$(.ci/$ASSET 2>&1); RC=$?

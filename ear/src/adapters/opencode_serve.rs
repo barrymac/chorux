@@ -214,6 +214,19 @@ impl HarnessAdapter for OpencodeServe {
         })
     }
 
+    fn session_exists<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<Result<bool, String>>> + Send + 'a>> {
+        Box::pin(async move {
+            let id = session_id.trim();
+            if id.is_empty() {
+                return Some(Ok(false));
+            }
+            Some(self.session_exists_inner(id).await)
+        })
+    }
+
     fn spawn_and_deliver<'a>(
         &'a self,
         title: &'a str,
@@ -290,9 +303,31 @@ impl OpencodeServe {
         self.wire.store(api as u8, Ordering::Release);
     }
 
+    /// Direct O(1) lookup for ONE session id (`GET /api/session/<id>` on v2,
+    /// `GET /session/<id>` on v1). Prevents busy pods with >500 sessions from
+    /// false-negative `WAKE HELD` when the list window omits an older live seat.
+    async fn session_exists_inner(&self, session_id: &str) -> Result<bool, String> {
+        let (host, port, base_path) = self.parse_url()?;
+        let path = if self.wire_api() == WireApi::V1 {
+            format!("{}/session/{}", base_path, session_id)
+        } else {
+            format!("{}/api/session/{}", base_path, session_id)
+        };
+        match self
+            .http_request(&host, port, &format!("GET {} HTTP/1.1", path))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.contains("session not found") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Fetch the raw session list JSON, auto-detecting OpenCode v2
-    /// (`GET /api/session`) vs OpenCode v1 (`GET /session`) once and caching
-    /// the detected generation on this adapter instance.
+    /// (`GET /api/session?limit=500`) vs OpenCode v1 (`GET /session`) once and
+    /// caching the detected generation on this adapter instance.
+    /// OpenCode v2 defaults to `limit=50` when omitted, truncating active seats
+    /// on busy worker pods.
     async fn fetch_session_list_raw(&self) -> Result<String, String> {
         let (host, port, base_path) = self.parse_url()?;
         if self.wire_api() == WireApi::V1 {
@@ -300,7 +335,7 @@ impl OpencodeServe {
                 .http_request(&host, port, &format!("GET {}/session HTTP/1.1", base_path))
                 .await;
         }
-        let v2_path = format!("{}/api/session", base_path);
+        let v2_path = format!("{}/api/session?limit=500", base_path);
         match self
             .http_request(&host, port, &format!("GET {} HTTP/1.1", v2_path))
             .await
@@ -1003,8 +1038,8 @@ mod tests {
         assert_eq!(sessions[0].last_activity_ms, Some(1712345678000));
         assert_eq!(
             seen.lock().unwrap()[0],
-            "GET /api/session HTTP/1.1",
-            "attest is a read of the session list"
+            "GET /api/session?limit=500 HTTP/1.1",
+            "attest is a read of the session list with explicit limit"
         );
     }
 
@@ -1190,7 +1225,7 @@ mod tests {
         a.deliver(&event, "room line from vip: ping", &dead).await;
         let reqs = seen.lock().unwrap().clone();
         assert_eq!(reqs.len(), 2, "list then prompt: {reqs:?}");
-        assert_eq!(reqs[0], "GET /api/session HTTP/1.1");
+        assert_eq!(reqs[0], "GET /api/session?limit=500 HTTP/1.1");
         assert_eq!(reqs[1], "POST /api/session/ses_t/prompt HTTP/1.1");
         assert!(
             !dead.exists(),
@@ -1367,7 +1402,7 @@ mod tests {
         let event = json!({"handle": "vip", "text": "ping"});
         a.deliver(&event, "room line from vip: ping", &dead).await;
         let reqs = seen.lock().unwrap().clone();
-        assert_eq!(reqs, vec!["GET /api/session HTTP/1.1"], "must list only and never POST /api/session: {reqs:?}");
+        assert_eq!(reqs, vec!["GET /api/session?limit=500 HTTP/1.1"], "must list only and never POST /api/session: {reqs:?}");
         let dlq = std::fs::read_to_string(&dead).expect("refusal must dead-letter loudly");
         assert!(dlq.contains("CHORUX_EAR_ALLOW_SESSION_SPAWN"), "dlq: {dlq}");
         std::fs::remove_dir_all(&dir).ok();
@@ -1414,7 +1449,7 @@ mod tests {
         assert_eq!(
             reqs,
             vec![
-                "GET /api/session HTTP/1.1",
+                "GET /api/session?limit=500 HTTP/1.1",
                 "GET /session HTTP/1.1",
                 "POST /session/ses_v1_agent/prompt_async HTTP/1.1",
                 "GET /session HTTP/1.1",
@@ -1447,12 +1482,53 @@ mod tests {
         let reqs = seen.lock().unwrap().clone();
         assert_eq!(
             reqs,
-            vec!["GET /api/session HTTP/1.1", "GET /session HTTP/1.1"],
+            vec!["GET /api/session?limit=500 HTTP/1.1", "GET /session HTTP/1.1"],
             "must never POST /session when allow_session_spawn=false: {reqs:?}"
         );
         let dlq = std::fs::read_to_string(&dead).expect("must dead-letter refusal loud");
         assert!(dlq.contains("CHORUX_EAR_ALLOW_SESSION_SPAWN"), "dlq: {dlq}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn consult_recovers_live_session_beyond_attest_pagination_window() {
+        // Simulates a busy pod where GET /api/session?limit=500 omits an older
+        // live session, but direct O(1) GET /api/session/<id> returns 200 OK
+        // (and 404 for a genuinely gone session).
+        let (base, seen) = stub_serve(vec![
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                "{\"data\":[{\"id\":\"ses_newest_1\"}]}"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                "{\"data\":{\"id\":\"ses_older_than_500\"}}"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                "{\"data\":[{\"id\":\"ses_newest_1\"}]}"
+            ),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ])
+        .await;
+        let adapter = adapter_at(&base);
+        let live = crate::liveness::consult(&adapter, "ses_older_than_500").await;
+        assert_eq!(live, crate::liveness::Liveness::Live);
+
+        let gone = crate::liveness::consult(&adapter, "ses_really_gone").await;
+        assert!(matches!(gone, crate::liveness::Liveness::Absent { .. }), "got: {gone:?}");
+
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(
+            reqs,
+            vec![
+                "GET /api/session?limit=500 HTTP/1.1",
+                "GET /api/session/ses_older_than_500 HTTP/1.1",
+                "GET /api/session?limit=500 HTTP/1.1",
+                "GET /api/session/ses_really_gone HTTP/1.1",
+            ],
+            "direct session lookup fallback sequence: {reqs:?}"
+        );
     }
 
     #[tokio::test]
@@ -1503,8 +1579,8 @@ mod tests {
         assert_eq!(sessions[0].id, "ses_live");
         assert_eq!(
             seen.lock().unwrap()[0],
-            "GET /api/session HTTP/1.1",
-            "attest is a read of the session list"
+            "GET /api/session?limit=500 HTTP/1.1",
+            "attest is a read of the session list with explicit limit"
         );
     }
 }
