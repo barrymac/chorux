@@ -34,11 +34,35 @@ use super::{dead_letter, AttestedSession, HarnessAdapter};
 // The opencode serve is always on localhost, so TLS is never needed.
 // ---------------------------------------------------------------------------
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 const IO_TIMEOUT_SECS: u64 = 30;
+
+/// Detected OpenCode serve wire generation (cached per adapter instance).
+/// - `Unknown`: tries v2 (`/api/session`) first, caches `V1` on 404/non-JSON
+///   fallback to `/session`.
+/// - `V2`: `GET/POST /api/session`, `POST /api/session/<id>/prompt` (`{"text"}`).
+/// - `V1`: `GET/POST /session`, `POST /session/<id>/prompt_async` (`{"parts":[{"type":"text","text"}]}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum WireApi {
+    Unknown = 0,
+    V1 = 1,
+    V2 = 2,
+}
+
+impl WireApi {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => WireApi::V1,
+            2 => WireApi::V2,
+            _ => WireApi::Unknown,
+        }
+    }
+}
 
 pub struct OpencodeServe {
     /// The serve's base URL (e.g. "http://127.0.0.1:4096")
@@ -50,9 +74,12 @@ pub struct OpencodeServe {
     /// The serve password, read from the standard env at build time
     /// (never stored, never logged, never self-seeded)
     password: String,
-    /// Session creation (`POST /api/session`) is HARD-BLOCKED by default
-    /// unless explicitly enabled via `CHORUX_EAR_ALLOW_SESSION_SPAWN=1`.
+    /// Session creation (`POST /api/session` or `POST /session`) is
+    /// HARD-BLOCKED by default unless explicitly enabled via
+    /// `CHORUX_EAR_ALLOW_SESSION_SPAWN=1`.
     allow_session_spawn: bool,
+    /// Cached OpenCode v2 vs v1 wire API mode.
+    wire: AtomicU8,
 }
 
 /// Build from the adapter arg string: `opencode-serve:<base-url>|<session-title>`
@@ -103,6 +130,7 @@ pub fn build(arg: &str) -> Result<Box<dyn HarnessAdapter>, String> {
         session_title,
         password,
         allow_session_spawn: super::session_spawn_enabled(),
+        wire: AtomicU8::new(WireApi::Unknown as u8),
     }))
 }
 
@@ -254,15 +282,72 @@ impl HarnessAdapter for OpencodeServe {
 }
 
 impl OpencodeServe {
-    /// GET /api/session → the harness's live sessions (docs/14: attest).
-    /// An unknown shape refuses: reading it as "no sessions" would silently
-    /// release every seat on the host.
-    async fn attest_inner(&self) -> Result<Vec<AttestedSession>, String> {
+    fn wire_api(&self) -> WireApi {
+        WireApi::from_u8(self.wire.load(Ordering::Acquire))
+    }
+
+    fn set_wire_api(&self, api: WireApi) {
+        self.wire.store(api as u8, Ordering::Release);
+    }
+
+    /// Fetch the raw session list JSON, auto-detecting OpenCode v2
+    /// (`GET /api/session`) vs OpenCode v1 (`GET /session`) once and caching
+    /// the detected generation on this adapter instance.
+    async fn fetch_session_list_raw(&self) -> Result<String, String> {
         let (host, port, base_path) = self.parse_url()?;
-        let path = format!("{}/api/session", base_path);
-        let body = self
-            .http_request(&host, port, &format!("GET {} HTTP/1.1", path))
-            .await?;
+        if self.wire_api() == WireApi::V1 {
+            return self
+                .http_request(&host, port, &format!("GET {}/session HTTP/1.1", base_path))
+                .await;
+        }
+        let v2_path = format!("{}/api/session", base_path);
+        match self
+            .http_request(&host, port, &format!("GET {} HTTP/1.1", v2_path))
+            .await
+        {
+            Ok(body) => {
+                // OpenCode v1 serves SPA HTML (<!doctype html>) on unknown
+                // /api/* paths; fall back to v1 GET /session only when the
+                // body is clearly not a valid session-list JSON payload.
+                if parse_session_list(&body).is_ok() {
+                    self.set_wire_api(WireApi::V2);
+                    return Ok(body);
+                }
+                if self.wire_api() == WireApi::V2 {
+                    return Ok(body);
+                }
+                match self
+                    .http_request(&host, port, &format!("GET {}/session HTTP/1.1", base_path))
+                    .await
+                {
+                    Ok(v1_body) if parse_session_list(&v1_body).is_ok() => {
+                        self.set_wire_api(WireApi::V1);
+                        Ok(v1_body)
+                    }
+                    _ => Ok(body),
+                }
+            }
+            Err(v2_err) => {
+                if self.wire_api() == WireApi::V2 || !v2_err.contains("session not found") {
+                    return Err(v2_err);
+                }
+                let v1_body = self
+                    .http_request(&host, port, &format!("GET {}/session HTTP/1.1", base_path))
+                    .await
+                    .map_err(|_| v2_err)?;
+                if parse_session_list(&v1_body).is_ok() {
+                    self.set_wire_api(WireApi::V1);
+                }
+                Ok(v1_body)
+            }
+        }
+    }
+
+    /// GET /api/session (v2) or GET /session (v1) → the harness's live
+    /// sessions (docs/14: attest). An unknown shape refuses: reading it as
+    /// "no sessions" would silently release every seat on the host.
+    async fn attest_inner(&self) -> Result<Vec<AttestedSession>, String> {
+        let body = self.fetch_session_list_raw().await?;
         parse_session_list(&body)
     }
 
@@ -270,10 +355,10 @@ impl OpencodeServe {
     /// (The by-title path — unchanged; the session-seat path is
     /// [`OpencodeServe::deliver_to_inner`], which never creates.)
     async fn deliver_inner(&self, title: &str, text: &str) -> Result<String, String> {
-        // 1. resolve the session by title
+        // 1. resolve the session by title (also detects v2 vs v1 wire)
         let session_id = match self.resolve_session(title).await? {
             Some(id) => id,
-            None => self.create_session(title).await?, // 2. not found → create
+            None => self.create_session(title).await?, // 2. not found → create (gated by allow_session_spawn)
         };
 
         // 3. POST the prompt (async — the session takes a turn)
@@ -282,13 +367,9 @@ impl OpencodeServe {
         Ok(session_id)
     }
 
-    /// GET /api/session — list sessions, find by title
+    /// GET /api/session (v2) or GET /session (v1) — list sessions, find by title
     async fn resolve_session(&self, title: &str) -> Result<Option<String>, String> {
-        let (host, port, base_path) = self.parse_url()?;
-        let path = format!("{}/api/session", base_path);
-        let body = self
-            .http_request(&host, port, &format!("GET {} HTTP/1.1", path))
-            .await?;
+        let body = self.fetch_session_list_raw().await?;
         // parse the JSON array, find the session by title
         // The response shape is: [{"id": "...", "title": "...", ...}, ...]
         let resp: Value = serde_json::from_str(&body)
@@ -317,7 +398,7 @@ impl OpencodeServe {
         Ok(None)
     }
 
-    /// POST /api/session — create a session with the title.
+    /// POST /api/session (v2) or POST /session (v1) — create a session with the title.
     ///
     /// Hard-blocked by default unless `CHORUX_EAR_ALLOW_SESSION_SPAWN=1` was
     /// explicitly set in the environment: waking existing live seats is always
@@ -330,11 +411,22 @@ impl OpencodeServe {
             ));
         }
         let (host, port, base_path) = self.parse_url()?;
-        let path = format!("{}/api/session", base_path);
-        let create_body = serde_json::json!({
-            "title": title,
-            "parentID": null,
-        });
+        let (path, create_body) = if self.wire_api() == WireApi::V1 {
+            (
+                format!("{}/session", base_path),
+                serde_json::json!({
+                    "title": title,
+                }),
+            )
+        } else {
+            (
+                format!("{}/api/session", base_path),
+                serde_json::json!({
+                    "title": title,
+                    "parentID": null,
+                }),
+            )
+        };
         let body = self
             .http_request_with_body(
                 &host,
@@ -354,13 +446,26 @@ impl OpencodeServe {
             .ok_or_else(|| format!("create: no session id in response: {}", body))
     }
 
-    /// POST /api/session/<id>/prompt — inject the text as an async turn
+    /// POST /api/session/<id>/prompt (v2: `{"text": ...}`) or
+    /// POST /session/<id>/prompt_async (v1: `{"parts": [{"type": "text", "text": ...}]}`)
+    /// — inject the text as an async turn.
     async fn post_prompt(&self, session_id: &str, text: &str) -> Result<(), String> {
         let (host, port, base_path) = self.parse_url()?;
-        let path = format!("{}/api/session/{}/prompt", base_path, session_id);
-        let prompt_body = serde_json::json!({
-            "text": text,
-        });
+        let (path, prompt_body) = if self.wire_api() == WireApi::V1 {
+            (
+                format!("{}/session/{}/prompt_async", base_path, session_id),
+                serde_json::json!({
+                    "parts": [{ "type": "text", "text": text }],
+                }),
+            )
+        } else {
+            (
+                format!("{}/api/session/{}/prompt", base_path, session_id),
+                serde_json::json!({
+                    "text": text,
+                }),
+            )
+        };
         let body = self
             .http_request_with_body(
                 &host,
@@ -369,9 +474,9 @@ impl OpencodeServe {
                 &prompt_body.to_string(),
             )
             .await?;
-        // a successful prompt returns 200 or 202
+        // a successful prompt returns 200, 202, or 204 (v1 prompt_async)
         // if we got here without an HTTP error, the prompt landed
-        let _ = body; // the response body is the new message, we don't need it
+        let _ = body; // the response body is the new message (or empty 204), we don't need it
         Ok(())
     }
 
@@ -730,6 +835,7 @@ mod tests {
             session_title: Some("t".to_string()),
             password: "x".to_string(),
             allow_session_spawn: false,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
         };
         let (host, port, path) = a.parse_url().unwrap();
         assert_eq!(host, "127.0.0.1");
@@ -744,6 +850,7 @@ mod tests {
             session_title: Some("t".to_string()),
             password: "x".to_string(),
             allow_session_spawn: false,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
         };
         let (host, port, path) = a.parse_url().unwrap();
         assert_eq!(host, "localhost");
@@ -758,6 +865,7 @@ mod tests {
             session_title: Some("t".to_string()),
             password: "x".to_string(),
             allow_session_spawn: false,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
         };
         let (_, port, _) = a.parse_url().unwrap();
         assert_eq!(port, 4096, "default port is the opencode serve standard");
@@ -864,6 +972,7 @@ mod tests {
             session_title: None,
             password: "test-pw".to_string(),
             allow_session_spawn: false,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
         }
     }
 
@@ -873,6 +982,7 @@ mod tests {
             session_title: None,
             password: "test-pw".to_string(),
             allow_session_spawn: allow,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
         }
     }
 
@@ -1074,6 +1184,7 @@ mod tests {
             session_title: Some("lane-omo".to_string()),
             password: "test-pw".to_string(),
             allow_session_spawn: false,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
         };
         let event = json!({"handle": "vip", "text": "ping"});
         a.deliver(&event, "room line from vip: ping", &dead).await;
@@ -1251,12 +1362,95 @@ mod tests {
             session_title: Some("chorux:dev:worker".to_string()),
             password: "test-pw".to_string(),
             allow_session_spawn: false,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
         };
         let event = json!({"handle": "vip", "text": "ping"});
         a.deliver(&event, "room line from vip: ping", &dead).await;
         let reqs = seen.lock().unwrap().clone();
         assert_eq!(reqs, vec!["GET /api/session HTTP/1.1"], "must list only and never POST /api/session: {reqs:?}");
         let dlq = std::fs::read_to_string(&dead).expect("refusal must dead-letter loudly");
+        assert!(dlq.contains("CHORUX_EAR_ALLOW_SESSION_SPAWN"), "dlq: {dlq}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn autodetects_opencode_v1_on_html_and_uses_prompt_async_204() {
+        // OpenCode v1 serve: GET /api/session returns SPA HTML,
+        // GET /session returns bare JSON array, POST /session/<id>/prompt_async returns 204.
+        let (base, seen) = stub_serve(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<!doctype html><html></html>",
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                "[{\"id\":\"ses_v1_agent\",\"title\":\"agent-room\"}]"
+            ),
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            // Subsequent attest uses cached V1 directly (zero /api/session probe!)
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                "[{\"id\":\"ses_v1_agent\",\"title\":\"agent-room\"}]"
+            ),
+        ])
+        .await;
+        let (dir, dead) = dlq_path("v1-autodetect");
+        let adapter = OpencodeServe {
+            base,
+            session_title: Some("agent-room".to_string()),
+            password: "test-pw".to_string(),
+            allow_session_spawn: false,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
+        };
+        let event = json!({"handle": "lead", "text": "@agent hello"});
+        adapter
+            .deliver(&event, "room line from lead: @agent hello", &dead)
+            .await;
+        assert!(!dead.exists(), "v1 deliver must succeed cleanly");
+        assert_eq!(adapter.wire_api(), WireApi::V1, "wire must be cached as V1");
+
+        let sessions = adapter.attest().await.expect("cached v1 attest must succeed");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "ses_v1_agent");
+
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(
+            reqs,
+            vec![
+                "GET /api/session HTTP/1.1",
+                "GET /session HTTP/1.1",
+                "POST /session/ses_v1_agent/prompt_async HTTP/1.1",
+                "GET /session HTTP/1.1",
+            ],
+            "v1 autodetect sequence: {reqs:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn autodetects_opencode_v1_on_404_and_still_hard_blocks_create_by_default() {
+        let (base, seen) = stub_serve(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n[]",
+        ])
+        .await;
+        let (dir, dead) = dlq_path("v1-create-blocked");
+        let adapter = OpencodeServe {
+            base,
+            session_title: Some("agent-room".to_string()),
+            password: "test-pw".to_string(),
+            allow_session_spawn: false,
+            wire: AtomicU8::new(WireApi::Unknown as u8),
+        };
+        let event = json!({"handle": "lead", "text": "@agent hello"});
+        adapter
+            .deliver(&event, "room line from lead: @agent hello", &dead)
+            .await;
+        assert_eq!(adapter.wire_api(), WireApi::V1);
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(
+            reqs,
+            vec!["GET /api/session HTTP/1.1", "GET /session HTTP/1.1"],
+            "must never POST /session when allow_session_spawn=false: {reqs:?}"
+        );
+        let dlq = std::fs::read_to_string(&dead).expect("must dead-letter refusal loud");
         assert!(dlq.contains("CHORUX_EAR_ALLOW_SESSION_SPAWN"), "dlq: {dlq}");
         std::fs::remove_dir_all(&dir).ok();
     }
