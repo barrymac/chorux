@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use crate::adapters::builders;
-use crate::mouth::{parse_mouth, MouthSpec};
+use crate::mouth::{parse_home_seat, parse_mouth, HomeSeatSpec, MouthSpec};
 
 /// One harness on this host: the adapter spec verbatim, split for the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub struct HarnessSpec {
 #[derive(Debug, Clone)]
 pub struct HostFacts {
     pub universes: Vec<MouthSpec>,
+    pub home_seats: Vec<HomeSeatSpec>,
     pub harnesses: Vec<HarnessSpec>,
     pub active_window: Duration,
     pub horizon: Duration,
@@ -57,6 +58,7 @@ pub struct HostFacts {
 /// never defaulted.
 pub fn parse_facts(args: &[String]) -> Result<HostFacts, String> {
     let mut universes: Vec<String> = Vec::new();
+    let mut home_seats: Vec<String> = Vec::new();
     let mut harnesses: Vec<String> = Vec::new();
     let mut active: Option<String> = None;
     let mut horizon: Option<String> = None;
@@ -69,6 +71,7 @@ pub fn parse_facts(args: &[String]) -> Result<HostFacts, String> {
         let takes_value = matches!(
             flag,
             "--universe"
+                | "--home-seat"
                 | "--harness"
                 | "--active-window"
                 | "--horizon"
@@ -84,6 +87,7 @@ pub fn parse_facts(args: &[String]) -> Result<HostFacts, String> {
         })?;
         match flag {
             "--universe" => universes.push(value.clone()),
+            "--home-seat" => home_seats.push(value.clone()),
             "--harness" => harnesses.push(value.clone()),
             "--active-window" => active = Some(value.clone()),
             "--horizon" => horizon = Some(value.clone()),
@@ -115,6 +119,10 @@ pub fn parse_facts(args: &[String]) -> Result<HostFacts, String> {
         universes: universes
             .iter()
             .map(|u| parse_mouth(u))
+            .collect::<Result<_, _>>()?,
+        home_seats: home_seats
+            .iter()
+            .map(|s| parse_home_seat(s))
             .collect::<Result<_, _>>()?,
         harnesses: harnesses
             .iter()

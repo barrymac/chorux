@@ -286,14 +286,42 @@ impl Claims {
     }
 
     /// Register an explicit per-universe `(home_room, home_handle)` route parsed
-    /// from `--universe <port>=<url>|<room>|<handle>`. Overrides global
-    /// `CHORUX_HOME_ROOM` / `CHORUX_HANDLE` for that universe so one ear daemon
+    /// from `--universe <port>=<url>|<room>|<handle>` or `--home-seat <url>|<room>|<handle>`.
+    /// Overrides global `CHORUX_HOME_ROOM` / `CHORUX_HANDLE` for that universe so one ear daemon
     /// can hold distinct handles across multiple planes.
     pub fn register_home_route(&self, universe: &str, room: String, handle: String) {
         self.home_routes
             .lock()
             .expect("home_routes poison")
-            .insert(universe.to_string(), (room, handle));
+            .insert(universe.trim_end_matches('/').to_string(), (room, handle));
+    }
+
+    pub fn has_home_routes(&self) -> bool {
+        !self.home_routes.lock().expect("home_routes poison").is_empty()
+    }
+
+    /// Concrete universes to hydrate, reconcile, and auto-seat for a given mouth
+    /// `upstream`. When `upstream` is a multi-universe gateway root with explicit
+    /// `/u/<name>` home routes registered via `--home-seat`, return those concrete
+    /// plane URLs (sorted) instead of polling `/namespace` on the gateway root.
+    /// Otherwise return `[upstream]` unchanged.
+    pub fn reconcile_universes_for(&self, upstream: &str) -> Vec<String> {
+        let base = upstream.trim_end_matches('/');
+        let prefix = format!("{base}/u/");
+        let mut routed: Vec<String> = self
+            .home_routes
+            .lock()
+            .expect("home_routes poison")
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        if routed.is_empty() {
+            vec![base.to_string()]
+        } else {
+            routed.sort();
+            routed
+        }
     }
 
     #[allow(dead_code)] // tests read the registry directly; release closes over it
@@ -2707,6 +2735,47 @@ mod tests {
             select_home_session(&with_seat, Some("chorux room seat")).map(|s| s.id.as_str()),
             Some("ses_chorux_room")
         );
+    }
+
+    #[test]
+    fn reconcile_universes_for_resolves_gateway_home_seats_and_leaves_single_plane_alone() {
+        let claims = claims_with(vec![]);
+        assert_eq!(
+            claims.reconcile_universes_for("http://room.example:8080/"),
+            vec!["http://room.example:8080".to_string()]
+        );
+
+        claims.register_home_route(
+            "http://gw.example/u/stable/",
+            "ee-swarm".into(),
+            "freebeer-dev@stable".into(),
+        );
+        claims.register_home_route(
+            "http://gw.example/u/dev",
+            "ee-swarm".into(),
+            "ee-pm@dev".into(),
+        );
+        claims.register_home_route(
+            "http://gw.example/u/ee-test",
+            "ee-swarm".into(),
+            "freebeer-dev@test".into(),
+        );
+
+        // Gateway root resolves to its registered concrete /u/<plane> URLs (sorted)
+        assert_eq!(
+            claims.reconcile_universes_for("http://gw.example/"),
+            vec![
+                "http://gw.example/u/dev".to_string(),
+                "http://gw.example/u/ee-test".to_string(),
+                "http://gw.example/u/stable".to_string(),
+            ]
+        );
+        // Unrelated single-plane upstream stays untouched
+        assert_eq!(
+            claims.reconcile_universes_for("http://other.example:8080"),
+            vec!["http://other.example:8080".to_string()]
+        );
+        assert!(claims.has_home_routes());
     }
 }
 

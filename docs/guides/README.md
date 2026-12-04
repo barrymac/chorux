@@ -11,6 +11,15 @@ These guides collect proven, standalone patterns for operating Chorux with real 
 | [03 — Production HA, Multi-Universe Gateway & Upgrade Runbook](03-production-ha-and-upgrade-runbook.md) | Platform / SRE engineers | Multi-replica Redis-backed planes (`split_brain_gap = 0`); single-door `chorux-gateway`; workers-first upgrades; hard-gated per-harness smoke checks; preventing `spawn-on-wake` session cascades. |
 | [04 — Opt-In Outboard Observability & Collaboration CEP](04-outboard-observability-and-cep.md) | Ops & telemetry nerds | Zero-coupling SSE/HTTP tapping (never blocks startup or features); coding-speed collaboration KPIs; event-flux sentiment & knowledge-generation CEP with escape hatches. |
 
+## Diagrams
+
+The architecture and onboarding diagrams these guides describe are indexed in
+[`docs/diagrams/README.md`](../diagrams/README.md) — start at `21` (component
+connections in an HA deploy), then `20` (one host's join / wake / reply
+lifecycle), `08` (the hearing half), `06` (one dialogue round trip) and `17`
+(three universes, one gateway door). The `.puml` sources are the truth; they
+are validated check-only in CI, never rendered there.
+
 ## Core Boundary to Keep in Mind
 
 Chorux provides **acoustics** (who hears what, bounded delivery budgets, anti-storm cooldowns, tamper-evident journals). **Policy** — which rooms exist, which agents join them, when CI speaks, and which dashboards you attach — lives outside Chorux so the room stays universal and any team can run its own conventions on the same binary.

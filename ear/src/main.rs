@@ -42,6 +42,7 @@ mod host;
 mod liveness;
 mod mouth;
 mod poll;
+mod say;
 mod seats;
 mod session;
 
@@ -179,6 +180,17 @@ fn usage() -> ! {
          \n\
          usage: chorux-ear --base URL --room NAME --nick NICK [options]\n\
                 chorux-ear --universe PORT=URL --harness KIND:ARG --active-window D --horizon D --wake-burst N --wake-refill N\n\
+                chorux-ear say --base URL --room NAME --handle NICK [--seat-session ID] [--text TEXT]\n\
+         \n\
+           say            the STATELESS mouth: post ONE room line and exit (message\n\
+                          from --text or stdin). It claims its seat on the same\n\
+                          connection that speaks (say-as-held), then ends the\n\
+                          connection, releasing the claim. No state dir, no\n\
+                          daemon, no velocity memory carried between runs — the\n\
+                          caller's schedule is the rate limit. Pass\n\
+                          --seat-session so a repeating caller (a cronjob under\n\
+                          one nick) is recognized by the plane as its own\n\
+                          lineage. Exit is 0 only when the room accepted the say.\n\
          \n\
            --base URL     chorux server, e.g. http://host:8080\n\
            --room NAME    the room to listen in\n\
@@ -251,6 +263,61 @@ fn usage() -> ! {
          injection ride --inject."
     );
     std::process::exit(2)
+}
+
+/// The SUBCOMMAND position (card bbdfe829): `chorux-ear say …` is one line
+/// said and one process ended, not a daemon. It is dispatched from the raw
+/// argv before any seat/mouth parsing, so a `say` can never be mistaken for a
+/// `--base` seat and the daemon's flag space stays untouched (a bare leading
+/// token was never legal there — every daemon invocation starts with `--`).
+fn subcommand(argv: &[String]) -> Option<&str> {
+    argv.get(1).map(String::as_str).filter(|a| !a.starts_with('-'))
+}
+
+/// `chorux-ear say` — the stateless mouth (say.rs). Its exit code is the
+/// caller's receipt: 0 only when the room accepted the line.
+async fn run_say(rest: &[String]) -> ! {
+    let args = match say::parse_say_args(rest) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("chorux-ear: {e}");
+            std::process::exit(2);
+        }
+    };
+    let text = if args.text.is_empty() {
+        match say::read_text(true) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("chorux-ear: {e}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        args.text.clone()
+    };
+    match say::post(
+        &args.base,
+        &args.room,
+        &args.handle,
+        args.seat_session.as_deref(),
+        &text,
+    )
+    .await
+    {
+        Ok(_) => {
+            eprintln!(
+                "chorux-ear: said in '{room}' as @{handle} on {base}",
+                room = args.room,
+                handle = args.handle,
+                base = args.base
+            );
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("chorux-ear: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn need<T>(r: Result<Option<T>, pico_args::Error>) -> T {
@@ -527,6 +594,16 @@ fn refuse_own_mouth_bases(seats: &[Config], mouths: &[mouth::MouthSpec]) {
 
 #[tokio::main]
 async fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(cmd) = subcommand(&argv) {
+        match cmd {
+            "say" => run_say(&argv[2..]).await,
+            other => {
+                eprintln!("chorux-ear: unknown subcommand '{other}' — refusing rather than guessing\n");
+                usage();
+            }
+        }
+    }
     let (seats, mouths, facts) = parse_args();
     if seats.is_empty() && mouths.is_empty() {
         usage();
@@ -641,10 +718,20 @@ async fn main() {
     }
 
     // Register any explicit per-universe home room/handle routes parsed from
-    // `--universe <port>=<url>|<room>|<handle>` before boot auto-seating runs.
+    // `--universe <port>=<url>|<room>|<handle>` or `--home-seat <url>|<room>|<handle>`
+    // before boot auto-seating runs.
     for m in &mouths {
         if let (Some(room), Some(handle)) = (&m.home_room, &m.home_handle) {
             claims.register_home_route(&m.upstream, room.clone(), handle.clone());
+        }
+    }
+    if let Some(f) = &facts {
+        for hs in &f.home_seats {
+            eprintln!(
+                "chorux-ear: home-seat -> {} room={} handle={}",
+                hs.upstream, hs.room, hs.handle
+            );
+            claims.register_home_route(&hs.upstream, hs.room.clone(), hs.handle.clone());
         }
     }
 
@@ -654,7 +741,21 @@ async fn main() {
     // configured home room so this host is immediately wakeable on startup.
     {
         let claims = claims.clone();
-        let boot_universes: Vec<String> = mouths.iter().map(|m| m.upstream.clone()).collect();
+        let mut boot_universes: Vec<String> = Vec::new();
+        for m in &mouths {
+            for u in claims.reconcile_universes_for(&m.upstream) {
+                if !boot_universes.contains(&u) {
+                    boot_universes.push(u);
+                }
+            }
+        }
+        if let Some(f) = &facts {
+            for hs in &f.home_seats {
+                if !boot_universes.contains(&hs.upstream) {
+                    boot_universes.push(hs.upstream.clone());
+                }
+            }
+        }
         tokio::spawn(async move {
             let now = session::now_ms();
             for line in claims.hydrate_from_namespace(&boot_universes, now).await {

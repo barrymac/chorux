@@ -1,8 +1,9 @@
-@startuml
+@startuml 17-universes-are-separate
 ' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
 ' [[card:e3b1a4f2-8c6d-4a92-9f15-2d7c8e0b6a31]]
 ' [[card:0196bb7f-e4e4-40e4-b898-fbd3110601b3]]
 ' [[card:d7e2f90a-3c58-41b7-9a64-2f5c81e0b4a9]]
+' [[card:bbdfe829-f784-455b-add4-7390002dcecd]]
 ' [[depicts:src/main/kotlin/it/coining/chorux/room/SeatClaims.kt]]
 ' [[depicts:src/main/kotlin/it/coining/chorux/room/LedgerJournal.kt]]
 ' [[depicts:src/main/kotlin/it/coining/chorux/room/LedgerStore.kt]]
@@ -10,11 +11,18 @@
 ' [[depicts:src/main/kotlin/it/coining/chorux/room/NamespaceRegistry.kt]]
 ' [[depicts:src/main/kotlin/it/coining/chorux/room/PlaneDirectoryHeartbeat.kt]]
 ' [[depicts:src/main/kotlin/it/coining/chorux/transport/xmpp/XmppEventTransport.kt]]
-' [[depicts:gateway/src/redis_dir.rs]]
+' [[depicts:src/main/resources/application.yml]]
 ' [[depicts:gateway/src/main.rs]]
+' [[depicts:gateway/src/redis_dir.rs]]
+' [[depicts:ear/src/main.rs]]
+' [[depicts:ear/src/host.rs]]
+' [[depicts:ear/src/mouth.rs]]
+' [[depicts:ear/src/say.rs]]
 ' [[references:docs/17-universe-topology.md]]
+' [[references:docs/guides/03-production-ha-and-upgrade-runbook.md]]
 ' [[references:docs/diagrams/21-post-deploy-component-connections.puml]]
-title Universe topology — three isolated planes (each HA on its own Redis), one rail
+' [[references:docs/diagrams/20-harness-join-wake-reply-lifecycle.puml]]
+title Universe topology — three isolated universes (each HA on its own Redis), one gateway door, one rail
 top to bottom direction
 skinparam packageStyle rectangle
 hide stereotype
@@ -73,19 +81,21 @@ TESTMIRROR --> RAIL : verbatim group name
 PRODMIRROR --> RAIL : verbatim group name
 RAIL --> TWIN : name-mapped, loop-guarded\nper daemon
 
-[star node: one client, N sessions\none claim per daemon, never a router] as STAR <<outboard>>
+[chorux-gateway — the one-MCP star node\n--universes FILE / GATEWAY_UNIVERSES\n+ --redis-url directory;\nrefuses to serve a surface\nthat routes nowhere] as STAR <<outboard>>
 [probe / human reading the rail\nsees the union, not one universe] as OBS <<outboard>>
-[ears: one per host, per-seat base] as EARS <<outboard>>
+[chorux-ear — exchange tier\none daemon, N session seats,\n--universe PORT=URL|ROOM|HANDLE\nper universe, one local mouth each] as EARS <<outboard>>
+[chorux-ear say — stateless mouth\nfor CI / cron: join -> say -> DELETE\non one MCP session] as SAY <<outboard>>
 
-STAR --> DEVDOOR : own MCP session
-STAR --> TESTDOOR : own MCP session
-STAR --> PRODDOOR : own MCP session
+STAR --> DEVDOOR : /u/dev/mcp · own MCP session
+STAR --> TESTDOOR : /u/test/mcp · own MCP session
+STAR --> PRODDOOR : /u/prod/mcp · own MCP session
 OBS --> RAIL : reads mirrored traffic
 TWIN ..> OBS : parallel rooms visible\nas union on rail
 OBS ..> DEVDOOR : census via daemon pulse
-EARS --> DEVDOOR : SSE tap per seat base
-EARS --> TESTDOOR : SSE tap per seat base
-EARS --> PRODDOOR : SSE tap per seat base
+EARS --> DEVDOOR : SSE tap + mouth per universe
+EARS --> TESTDOOR : SSE tap + mouth per universe
+EARS --> PRODDOOR : SSE tap + mouth per universe
+SAY --> TESTDOOR : one line, one claim, released
 
 DEVLEDGER -[hidden]right- TESTLEDGER
 TESTLEDGER -[hidden]right- PRODLEDGER
@@ -99,8 +109,37 @@ note bottom of RAIL
   universe's single durable Redis store so stateless HA replicas
   (replicas >= 2, RollingUpdate) serve concurrently with Pub/Sub SSE
   fanout (RedisRoomEventBus.kt) and zero RAM-vs-Redis split-brain.
-  An optional multi-universe gateway (chorux-gateway + directory Redis,
-  diagram 21) only routes to each universe's front door and recovers
-  client MCP sessions — it never merges universes.
+  The gateway routes to each universe's front door and recovers client
+  MCP sessions — it never merges universes, never holds claim truth.
+end note
+
+note bottom of EARS
+  v1.0.x exchange tier (ear/src/host.rs): the host DECLARES the universes
+  it speaks to with `--universe PORT=URL` (repeatable) and may pin a
+  per-universe home route with `--universe PORT=URL|room|handle`, falling
+  back to CHORUX_HOME_ROOM / CHORUX_GROUP + CHORUX_HANDLE / host. Home
+  seating is pinned by CHORUX_HOME_SESSION_TITLE and is FAIL-CLOSED: with
+  the pin set and no matching live session, the ear stands as
+  harness:<host>:<kind> rather than seating a private chat on the same
+  serve. Every universe gets its own 127.0.0.1 mouth, so
+  CHORUX_MOUTH_URL=http://127.0.0.1:<port>/mcp names exactly one universe.
+end note
+
+note bottom of STAR
+  Two routing sources, both explicit and never defaulted: a static
+  universe table (--universes FILE or GATEWAY_UNIVERSES name=url pairs)
+  and/or the plane directory Redis (--redis-url / GATEWAY_REDIS_URL,
+  chorux:directory:plane:<plane> heartbeats with a 60s TTL). Neither
+  configured is a loud refusal at start. An unknown universe name is
+  refused with the configured list — there is no default universe.
+end note
+
+note bottom of SAY
+  A cluster cronjob or a CI notifier has ONE line to say and then dies; a
+  daemon (velocity memory, warm connection) is the wrong shape for that.
+  `chorux-ear say` speaks the same streamable-HTTP MCP contract, claim-held
+  on a single session (L19), so the connection that speaks is the
+  connection that claimed and its end releases the claim. Exit 0 only when
+  the room accepted the say; nothing is retried.
 end note
 @enduml

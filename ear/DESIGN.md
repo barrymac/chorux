@@ -161,6 +161,27 @@ The paw python (`pi-ear.py` poll ear, `deliver-fifo`, `deliver-pi-rpc`) is
 absorbed into this daemon; the files are deleted. One rust binary per host
 is now the whole agent client:
 
+- **The stateless mouth: `chorux-ear say`** (card bbdfe829). A daemon is the
+  right shape for an agent that lives on the host — it holds the velocity
+  gate's memory and one warm connection for many speakers. It is the WRONG
+  shape for a cluster cronjob or a CI notification, which has one line to say
+  and then dies. Those callers used a Python script and a hand-rolled MCP
+  client to say one sentence; `chorux-ear say --base URL --room GROUP
+  --handle NICK [--seat-session ID] [--text TEXT]` retires it. The binary
+  that already speaks the protocol says the line, with no state directory, no
+daemon, and no budget carried between runs — the caller's own schedule is
+  the rate limit (a stateless command has no memory to keep a budget in, and
+  a fresh-per-run budget would always permit, which is worse than none).  The message comes from `--text` or stdin. Speech stays CLAIM-HELD: the
+  command joins as its handle and says on the SAME MCP session, then ends the
+  connection, which releases the claim (L19) — a fresh session per call would
+  leak a claim per call and talk as a connection holding nothing (docs/16).
+  `--seat-session` is the durability fact: a repeating caller declares the id
+  it speaks as, so a plane whose namespace registry already knows the nick
+  recognizes the lineage instead of refusing it to a new session (docs/02).
+  Exit is 0 only when the room accepted the say; an unreachable server, an
+  MCP error, a refused join, or a refused say all exit non-zero carrying the
+  room's own words. Nothing is retried: a notification that could not be
+  delivered is reported, never silently re-sent — the caller's job is to know.
 - **Sources staffed**: `sse` (default — the tap, unchanged) and `poll`
   (the pi tier: request/response MCP, initialize handshake, cursor =
   newest `at`, catch-up once — for tunnels and resource-constrained

@@ -496,6 +496,105 @@ pub(crate) fn parse_mouth(spec: &str) -> Result<MouthSpec, String> {
     })
 }
 
+/// One explicit home-seat binding parsed from `--home-seat BASE_URL|ROOM|HANDLE`.
+/// Used with a multi-universe gateway (`--universe 18099=http://chorux-gateway...`)
+/// so a single local MCP port (`:18099`) can hydrate, auto-seat, and tap multiple
+/// `/u/<universe>` planes without exposing multiple MCP servers to the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HomeSeatSpec {
+    pub(crate) upstream: String,
+    pub(crate) room: String,
+    pub(crate) handle: String,
+}
+
+pub(crate) fn parse_home_seat(spec: &str) -> Result<HomeSeatSpec, String> {
+    let parts: Vec<&str> = spec.split('|').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "home-seat '{spec}': want BASE_URL|ROOM|HANDLE (got {} '|'-separated segments)",
+            parts.len()
+        ));
+    }
+    let upstream = parts[0].trim();
+    let room = parts[1].trim();
+    let handle = parts[2].trim();
+    if !(upstream.starts_with("http://") || upstream.starts_with("https://")) {
+        return Err(format!(
+            "home-seat '{spec}': base URL must be http(s)://… — fail loud, never guess a scheme"
+        ));
+    }
+    if room.is_empty()
+        || room.contains('@')
+        || room.contains('/')
+        || room.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "home-seat '{spec}': invalid room '{room}' (bare localpart required, no '@', '/', or spaces)"
+        ));
+    }
+    if handle.is_empty() || handle.contains('/') || handle.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "home-seat '{spec}': invalid handle '{handle}' (non-empty, no '/' or spaces)"
+        ));
+    }
+    Ok(HomeSeatSpec {
+        upstream: upstream.trim_end_matches('/').to_string(),
+        room: room.to_string(),
+        handle: handle.to_string(),
+    })
+}
+
+/// Legal gateway universe path segment (`/u/<name>/…`), matching gateway/src/main.rs
+/// G7: `[A-Za-z0-9][A-Za-z0-9_-]*`.
+pub(crate) fn legal_universe_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Resolve the concrete plane base URL for claims, SSE taps, and `/u/<universe>/mcp`
+/// routing. Direct single-plane calls (`call_universe = None`) keep `upstream`
+/// unchanged; gateway-parameterized calls (`universe: "dev"`) resolve to
+/// `<upstream>/u/dev` after validating the path segment loudly.
+fn effective_seat_universe(upstream: &str, call_universe: Option<&str>) -> Result<String, String> {
+    let base = upstream.trim_end_matches('/');
+    match call_universe.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(base.to_string()),
+        Some(u) => {
+            if !legal_universe_name(u) {
+                return Err(format!(
+                    "invalid universe '{u}' — must match [A-Za-z0-9][A-Za-z0-9_-]* (gateway path segment law G7)"
+                ));
+            }
+            Ok(format!("{base}/u/{u}"))
+        }
+    }
+}
+
+/// Remove the gateway's `universe` routing argument before forwarding an attested
+/// call to a pinned `/u/<universe>/mcp` door (which expects the four stock room
+/// arguments only; unknown fields are refused whole by the daemon's strict contract).
+fn strip_universe_arg(body: &[u8]) -> Bytes {
+    let mut v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return Bytes::copy_from_slice(body),
+    };
+    let removed = match v.pointer_mut("/params/arguments") {
+        Some(Value::Object(args)) => args.remove("universe").is_some(),
+        _ => false,
+    };
+    if !removed {
+        return Bytes::copy_from_slice(body);
+    }
+    match serde_json::to_vec(&v) {
+        Ok(b) => Bytes::from(b),
+        Err(_) => Bytes::copy_from_slice(body),
+    }
+}
+
 /// Minimum interval between `initialize`-triggered background discovery sweeps
 /// so a burst of connecting MCP clients never piles up duplicate `/namespace`
 /// and `/api/session` scans.
@@ -553,7 +652,7 @@ impl MouthState {
         let claims = self.claims.clone();
         tokio::spawn(async move {
             let _guard = flag;
-            let univs = vec![upstream.clone()];
+            let univs = claims.reconcile_universes_for(&upstream);
             for line in claims.hydrate_from_namespace(&univs, now).await {
                 eprintln!("chorux-ear: {line}");
             }
@@ -584,6 +683,7 @@ impl MouthState {
 /// A parsed `tools/call: say` — the only request body we ever gate.
 struct SayCall {
     id: Value,
+    universe: Option<String>,
     group: String,
     handle: String,
     text: String,
@@ -595,6 +695,7 @@ struct SayCall {
 struct Call {
     tool: String,
     id: Option<Value>,
+    universe: Option<String>,
     group: Option<String>,
     handle: Option<String>,
     seat_session: Option<String>,
@@ -606,6 +707,7 @@ struct Call {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandleCall {
     pub(crate) tool: String,
+    pub(crate) universe: Option<String>,
     pub(crate) group: String,
     pub(crate) handle: String,
     pub(crate) seat_session: Option<String>,
@@ -630,6 +732,7 @@ fn parse_call(body: &[u8]) -> Option<Call> {
     Some(Call {
         tool,
         id: v.get("id").cloned(),
+        universe: arg("universe"),
         group: arg("group"),
         handle: arg("handle"),
         seat_session: arg("seatSession"),
@@ -648,6 +751,7 @@ fn parse_handle_bearing(body: &[u8]) -> Option<HandleCall> {
     }
     Some(HandleCall {
         tool: call.tool,
+        universe: call.universe,
         group: call.group?,
         handle: call.handle?,
         seat_session: call.seat_session,
@@ -664,6 +768,7 @@ fn intercept_say(body: &[u8]) -> Option<SayCall> {
     }
     Some(SayCall {
         id: call.id?,
+        universe: call.universe,
         group: call.group?,
         handle: call.handle?,
         text: call.text?,
@@ -734,8 +839,9 @@ fn valid_session_id(s: &str) -> bool {
 }
 
 /// Bare-handle auto-ear-binding: enabled explicitly via `CHORUX_AUTO_BIND_BARE`,
-/// or automatically on managed worker pods/hosts where `CHORUX_HOME_ROOM` is set.
-fn auto_bind_bare_enabled() -> bool {
+/// or automatically on managed worker pods/hosts where `CHORUX_HOME_ROOM` or
+/// explicit per-universe `--home-seat` / `--universe ...|room|handle` routes exist.
+fn auto_bind_bare_enabled(has_home_routes: bool) -> bool {
     if let Ok(v) = std::env::var("CHORUX_AUTO_BIND_BARE") {
         let low = v.trim().to_ascii_lowercase();
         if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
@@ -745,10 +851,11 @@ fn auto_bind_bare_enabled() -> bool {
             return false;
         }
     }
-    std::env::var("CHORUX_HOME_ROOM")
-        .ok()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
+    has_home_routes
+        || std::env::var("CHORUX_HOME_ROOM")
+            .ok()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
 }
 
 /// The one request that means "a harness has just come up" — docs/14:
@@ -927,8 +1034,26 @@ async fn handle_request(
     // it passes through untouched and the ear seats nothing on its behalf (a
     // lane nick can therefore never be CLAIMED through an ear).
     let mut ride: Option<String> = None;
+    let mut forward_upstream = upstream.to_string();
+    let mut forward_body = body_bytes.clone();
     if method == Method::POST {
         if let Some(hc) = parse_handle_bearing(&body_bytes) {
+            let gateway_routed = hc
+                .universe
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|u| !u.is_empty());
+            let seat_universe = match effective_seat_universe(upstream, hc.universe.as_deref()) {
+                Ok(u) => u,
+                Err(e) => {
+                    return Ok(refusal_for(
+                        &body_bytes,
+                        &headers,
+                        "invalid-universe",
+                        format!("mouth refusal (invalid-universe): {e}"),
+                    ));
+                }
+            };
             let resolved: Option<(crate::seats::SeatName, bool)> =
                 if let Ok(name) = crate::seats::parse_handle(&hc.handle) {
                     Some((name, false))
@@ -939,10 +1064,13 @@ async fn handle_request(
                         .as_deref()
                         .filter(|ss| valid_session_id(ss) && bare_ok)
                         .map(|ss| ss.to_string());
-                    let auto_sid = if explicit.is_none() && bare_ok && auto_bind_bare_enabled() {
+                    let auto_sid = if explicit.is_none()
+                        && bare_ok
+                        && auto_bind_bare_enabled(state.claims.has_home_routes())
+                    {
                         state
                             .claims
-                            .latest_attested_session_for(upstream, &hc.group, &hc.handle)
+                            .latest_attested_session_for(&seat_universe, &hc.group, &hc.handle)
                             .await
                     } else {
                         None
@@ -959,7 +1087,7 @@ async fn handle_request(
                 } else {
                     state
                         .claims
-                        .seat_by_handle(upstream, &hc.group, &hc.handle)
+                        .seat_by_handle(&seat_universe, &hc.group, &hc.handle)
                         .map(|sn| (sn, true))
                 };
             if let Some((name, bare_handle)) = resolved {
@@ -1016,7 +1144,7 @@ async fn handle_request(
                             ));
                         }
                     };
-                    let conn = match claims.conn_for(upstream, &name.session).await {
+                    let conn = match claims.conn_for(&seat_universe, &name.session).await {
                         Ok(c) => c,
                         Err(e) => {
                             return Ok(refusal_for(
@@ -1027,12 +1155,18 @@ async fn handle_request(
                             ));
                         }
                     };
+                    let join_body = with_seat_facts(&body_bytes, &name.session, &harness);
+                    let wire_body = if gateway_routed {
+                        strip_universe_arg(&join_body)
+                    } else {
+                        join_body
+                    };
                     let resp = forward(
                         client,
-                        upstream,
+                        &seat_universe,
                         &method,
                         &headers,
-                        with_seat_facts(&body_bytes, &name.session, &harness),
+                        wire_body,
                         Some(&conn.mcp_session_id),
                         healed_sessions,
                     )
@@ -1052,7 +1186,7 @@ async fn handle_request(
                         !status.is_success() || mcp_tool_response_is_error(&resp_bytes);
                     if upstream_refused {
                         if claims.evict_room_seat(
-                            upstream,
+                            &seat_universe,
                             &hc.group,
                             &name.session,
                             &name.name,
@@ -1064,7 +1198,7 @@ async fn handle_request(
                             );
                         }
                     } else if let Err(e) = claims.register_join_with_wire(
-                        upstream,
+                        &seat_universe,
                         &hc.group,
                         &harness,
                         &name,
@@ -1099,7 +1233,7 @@ async fn handle_request(
                 // was woken to active before we looked would never re-open
                 // its claim or re-assert the joins it once made.
                 let now = crate::session::now_ms();
-                let seats = state.claims.seats_in(upstream, &name.session);
+                let seats = state.claims.seats_in(&seat_universe, &name.session);
                 if seats.is_empty() {
                     // no claim here: unchanged pass-through, and a life still
                     // renews whatever seats that session holds elsewhere
@@ -1115,7 +1249,7 @@ async fn handle_request(
                         let released = state
                             .claims
                             .close(
-                                upstream,
+                                &seat_universe,
                                 &name.session,
                                 "session gone — ghost",
                                 now,
@@ -1143,7 +1277,7 @@ async fn handle_request(
                         .iter()
                         .any(|(_, step)| *step == crate::seats::Step::Elder)
                     {
-                        match state.claims.reassert(upstream, &name.session, now).await {
+                        match state.claims.reassert(&seat_universe, &name.session, now).await {
                             Ok(rooms) => eprintln!(
                                 "chorux-ear: elder '{}' is back — claim re-opened, {} join(s) re-asserted {:?}",
                                 name.session,
@@ -1162,8 +1296,14 @@ async fn handle_request(
                     } else if let Err(e) = state.claims.life(&name.session, now) {
                         eprintln!("chorux-ear: seat life for '{}': {e}", name.session);
                     }
-                    match state.claims.conn_for(upstream, &name.session).await {
-                        Ok(conn) => ride = Some(conn.mcp_session_id),
+                    match state.claims.conn_for(&seat_universe, &name.session).await {
+                        Ok(conn) => {
+                            ride = Some(conn.mcp_session_id);
+                            if gateway_routed {
+                                forward_upstream = seat_universe;
+                                forward_body = strip_universe_arg(&body_bytes);
+                            }
+                        }
                         Err(e) => {
                             return Ok(refusal_for(
                                 &body_bytes,
@@ -1181,6 +1321,10 @@ async fn handle_request(
     // the ONE gated path: POST tools/call say
     if method == Method::POST {
         if let Some(call) = intercept_say(&body_bytes) {
+            let cap_group = match call.universe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(u) => format!("{u}/{}", call.group),
+                None => call.group.clone(),
+            };
             let band = broadcast_band(&call.text);
             let now = Instant::now();
             if band != MouthBand::Direct || state.policy.max_room_say_chars().is_some() {
@@ -1188,14 +1332,14 @@ async fn handle_request(
                     state.policy.as_ref(),
                     band,
                     &call.handle,
-                    &call.group,
+                    &cap_group,
                     &call.text,
                     now,
                 );
                 if let Err(refusal) = verdict {
                     eprintln!(
                         "chorux-ear: MOUTH REFUSAL [{}] @{}/{} — {}",
-                        refusal.law, call.handle, call.group, refusal.message
+                        refusal.law, call.handle, cap_group, refusal.message
                     );
                     let wants_sse = headers
                         .get("accept")
@@ -1211,10 +1355,10 @@ async fn handle_request(
             // a panic path.
             let resp = forward(
                 client,
-                upstream,
+                &forward_upstream,
                 &method,
                 &headers,
-                body_bytes,
+                forward_body,
                 ride.as_deref(),
                 healed_sessions,
             )
@@ -1224,7 +1368,7 @@ async fn handle_request(
                 state.table.lock().expect("budget poison").record(
                     band,
                     &call.handle,
-                    &call.group,
+                    &cap_group,
                     &call.text,
                     now,
                 );
@@ -1257,10 +1401,10 @@ async fn handle_request(
 
     forward(
         client,
-        upstream,
+        &forward_upstream,
         &method,
         &headers,
-        body_bytes,
+        forward_body,
         ride.as_deref(),
         healed_sessions,
     )
@@ -2958,5 +3102,61 @@ mod tests {
         assert!(parse_mouth("18100=http://room.example||nick").is_err());
         assert!(parse_mouth("18100=http://room.example|bad@room|nick").is_err());
         assert!(parse_mouth("18100=http://room.example|ee-swarm|").is_err());
+    }
+
+    #[test]
+    fn parse_home_seat_and_gateway_universe_routing_pin_v108_contract() {
+        let hs = parse_home_seat("http://gw.example/u/dev/|ee-swarm|ee-pm@dev").expect("valid");
+        assert_eq!(hs.upstream, "http://gw.example/u/dev");
+        assert_eq!(hs.room, "ee-swarm");
+        assert_eq!(hs.handle, "ee-pm@dev");
+
+        assert!(parse_home_seat("http://gw.example/u/dev|ee-swarm").is_err());
+        assert!(parse_home_seat("ftp://gw.example/u/dev|ee-swarm|nick").is_err());
+        assert!(parse_home_seat("http://gw.example/u/dev|bad/room|nick").is_err());
+        assert!(parse_home_seat("http://gw.example/u/dev|ee-swarm|bad/nick").is_err());
+
+        assert_eq!(
+            effective_seat_universe("http://gw.example/", None).unwrap(),
+            "http://gw.example"
+        );
+        assert_eq!(
+            effective_seat_universe("http://gw.example/", Some("ee-test")).unwrap(),
+            "http://gw.example/u/ee-test"
+        );
+        assert!(effective_seat_universe("http://gw.example", Some("../evil")).is_err());
+        assert!(effective_seat_universe("http://gw.example", Some("bad/seg")).is_err());
+
+        let raw = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "say",
+                "arguments": {
+                    "universe": "dev",
+                    "group": "ee-swarm",
+                    "handle": "ee-pm@dev",
+                    "text": "hello world"
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let hc = parse_handle_bearing(&bytes).expect("handle-bearing");
+        assert_eq!(hc.universe.as_deref(), Some("dev"));
+        assert_eq!(hc.group, "ee-swarm");
+        let sc = intercept_say(&bytes).expect("say");
+        assert_eq!(sc.universe.as_deref(), Some("dev"));
+
+        let stripped: Value = serde_json::from_slice(&strip_universe_arg(&bytes)).unwrap();
+        assert!(stripped.pointer("/params/arguments/universe").is_none());
+        assert_eq!(
+            stripped.pointer("/params/arguments/group").and_then(|v| v.as_str()),
+            Some("ee-swarm")
+        );
+        assert_eq!(
+            stripped.pointer("/params/arguments/text").and_then(|v| v.as_str()),
+            Some("hello world")
+        );
     }
 }

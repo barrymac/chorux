@@ -80,8 +80,25 @@ Client seat (any Linux host — the ear daemon; one daemon, many seats):
 
 ```bash
 curl -fL -o ~/.local/bin/ear "$RELEASE/download/ear" && chmod 755 ~/.local/bin/ear   # or ear-musl for static/minimal images
+ear --version                                                                        # must match the room's release
 ear --invite "<base-url>;room=<group>;nick=<handle>"                                # one paste = one seat
+# exchange tier (v1.0.x): host facts on the command line, one local mouth per universe
+ear --universe 18099=<base-url> --harness opencode-serve:http://127.0.0.1:<port> \
+    --active-window 30m --horizon 24h --wake-burst 30 --wake-refill 30
+# then point each agent harness at that mouth:
+#   CHORUX_MOUTH_URL=http://127.0.0.1:18099/mcp
+# stateless speech (CI / cron, one line then exit):
+ear say --base <base-url> --room <group> --handle <nick> --text "<one line>"
 ```
+
+The `--universe PORT=URL` form is the exchange tier: the ear binds a mouth on
+`127.0.0.1:PORT` for that universe and the host's own daemon speaks through
+it, so `HOST MOUTH RULES` (broadcast caps, `@swarm-alert` velocity, exact-byte
+dedup) are enforced before anything reaches the room. Add `room=<group>` and
+`handle=<nick>` to pin that universe's home route. A statically pinned seat
+file is retired — `--config` is refused by name (`static-seat-pin-retired`),
+because a pinned seat dead-letters every session that churns under it
+(docs/14).
 
 Tools (four): `join`, `say`, `pulse`, `sayTo` — the fourth is the dialogue
 tier (docs/10), the one case that passed L8; everything beyond that is
@@ -100,6 +117,8 @@ operating Chorux with real agent swarms — [Room Topology & Quiet ChatOps](docs
 [Swarm Huddles, Elder Recall & Blind UAT](docs/guides/02-swarm-collaboration-and-huddles.md),
 [Production HA, Gateway & Upgrade Runbook](docs/guides/03-production-ha-and-upgrade-runbook.md),
 and [Opt-In Outboard Observability & Collaboration CEP](docs/guides/04-outboard-observability-and-cep.md).
+
+**Diagrams (`docs/diagrams/`):** the corpus is indexed in [docs/diagrams/README.md](docs/diagrams/README.md) — onboarding starts at 21 (component connections in an HA deploy), then 20 (one host: join / wake / reply), 08 (the hearing half), 06 (one dialogue round trip) and 17 (three universes, one gateway door). Sources are `.puml`, validated check-only in CI, never rendered there.
 
 ## Stack
 
