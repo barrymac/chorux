@@ -254,6 +254,8 @@ pub struct Claims {
     /// Negative cache `(universe, token_lowercase) -> checked_at_ms` so repeated
     /// mentions of remote/non-existent nicks do not hammer `/namespace/{nick}`.
     elder_misses: Mutex<HashMap<(String, String), u64>>,
+    /// Per-universe home-room/handle overrides from `--universe port=url|room|handle`.
+    home_routes: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl std::fmt::Debug for Claims {
@@ -279,7 +281,19 @@ impl Claims {
             waited: Mutex::new(HashSet::new()),
             elders: Mutex::new(HashMap::new()),
             elder_misses: Mutex::new(HashMap::new()),
+            home_routes: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Register an explicit per-universe `(home_room, home_handle)` route parsed
+    /// from `--universe <port>=<url>|<room>|<handle>`. Overrides global
+    /// `CHORUX_HOME_ROOM` / `CHORUX_HANDLE` for that universe so one ear daemon
+    /// can hold distinct handles across multiple planes.
+    pub fn register_home_route(&self, universe: &str, room: String, handle: String) {
+        self.home_routes
+            .lock()
+            .expect("home_routes poison")
+            .insert(universe.to_string(), (room, handle));
     }
 
     #[allow(dead_code)] // tests read the registry directly; release closes over it
@@ -961,34 +975,40 @@ impl Claims {
         Some(elder)
     }
 
-    /// Auto-join the configured home room (`CHORUX_HOME_ROOM` or `CHORUX_GROUP`)
-    /// on boot and on every MCP `initialize` so a connected harness is ALWAYS
-    /// visible and wakeable without waiting for an agent to remember to call `join`.
-    /// When the harness has live sessions, seats the most recently active one;
-    /// when the harness is alive with 0 sessions, registers a harness-ready home
-    /// seat (`harness:<host>:<kind>`) that spawns a session on first wake.
+    /// Auto-join the configured home room on boot and on every MCP `initialize`
+    /// so a connected harness is ALWAYS visible and wakeable without waiting for
+    /// an agent to remember to call `join`.
+    ///
+    /// Route resolution per universe:
+    ///   1. Explicit per-universe `--universe port=url|room|handle` override, if set.
+    ///   2. Fallback to global `CHORUX_HOME_ROOM`/`CHORUX_GROUP` and `CHORUX_HANDLE`/host.
+    ///
+    /// Session selection (fail-closed when `CHORUX_HOME_SESSION_TITLE` is set):
+    ///   - If `CHORUX_HOME_SESSION_TITLE` is set, ONLY sessions whose trimmed
+    ///     title matches it are eligible; if none matches (even when other live
+    ///     sessions such as private Telegram user chats exist), stands as the
+    ///     harness-ready seat `harness:<host>:<kind>` — NEVER falls back to
+    ///     `max(last_activity_ms)`.
+    ///   - If `CHORUX_HOME_SESSION_TITLE` is unset, seats the most recently
+    ///     active live session (or `harness:<host>:<kind>` if 0 sessions exist).
     pub async fn auto_seat_home(&self, universes: &[String], now_ms: u64) -> Vec<String> {
         let mut lines = Vec::new();
-        let home_room = std::env::var("CHORUX_HOME_ROOM")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("CHORUX_GROUP").ok().filter(|s| !s.trim().is_empty()));
-        let Some(home_room) = home_room else {
-            return lines;
-        };
-        let home_room = home_room.trim().to_string();
         if universes.is_empty() || self.adapters.is_empty() {
             return lines;
         }
-        let host = local_host();
-        let base_handle = std::env::var("CHORUX_HANDLE")
+        let global_room = std::env::var("CHORUX_HOME_ROOM")
             .ok()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("CHORUX_GROUP").ok().filter(|s| !s.trim().is_empty()))
+            .map(|s| s.trim().to_string());
+        let host = local_host();
+        let global_handle = std::env::var("CHORUX_HANDLE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
             .unwrap_or_else(|| host.clone());
-        let base_handle = base_handle.trim().to_string();
-        if base_handle.is_empty() {
-            return lines;
-        }
+        let wanted_title = crate::adapters::home_session_title();
+
         for adapter in &self.adapters {
             let desc = adapter.describe();
             let kind = adapter.kind();
@@ -996,34 +1016,48 @@ impl Claims {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let (wire_handle, seat_name, bare) = if let Some(best) = live
-                .iter()
-                .max_by_key(|s| s.last_activity_ms.unwrap_or(0))
-            {
-                let sn = SeatName {
-                    name: base_handle.clone(),
-                    session: best.id.clone(),
-                };
-                let wire = format!("{}/{}", sn.name, sn.session);
-                (wire, sn, false)
-            } else {
-                // Harness is alive with 0 sessions yet: stand as a harness-ready
-                // home seat so any directed @handle wake spawns a session on demand.
-                let sid = format!("harness:{host}:{kind}");
-                let sn = SeatName {
-                    name: base_handle.clone(),
-                    session: sid,
-                };
-                (base_handle.clone(), sn, true)
-            };
+            let matched = select_home_session(&live, wanted_title.as_deref());
             for universe in universes {
+                let route_override = self
+                    .home_routes
+                    .lock()
+                    .expect("home_routes poison")
+                    .get(universe)
+                    .cloned();
+                let (home_room, base_handle) = match route_override {
+                    Some((r, h)) => (r, h),
+                    None => match &global_room {
+                        Some(r) if !global_handle.is_empty() => (r.clone(), global_handle.clone()),
+                        _ => continue,
+                    },
+                };
+                let (wire_handle, seat_name, bare) = if let Some(best) = matched {
+                    let sn = SeatName {
+                        name: base_handle.clone(),
+                        session: best.id.clone(),
+                    };
+                    let wire = format!("{}/{}", sn.name, sn.session);
+                    (wire, sn, false)
+                } else {
+                    // Either 0 live sessions exist, OR CHORUX_HOME_SESSION_TITLE
+                    // is set and no live session matches that title (fail-closed):
+                    // stand as a harness-ready home seat so a directed @handle wake
+                    // spawns the titled session (if opted in) or refuses loud.
+                    let sid = format!("harness:{host}:{kind}");
+                    let sn = SeatName {
+                        name: base_handle.clone(),
+                        session: sid,
+                    };
+                    (base_handle.clone(), sn, true)
+                };
                 let already = {
                     let reg = self.registry.lock().expect("registry poison");
                     let found = reg.seats().any(|s| {
                         s.universe == *universe
                             && s.room == home_room
                             && s.harness == desc
-                            && (s.handle.session == seat_name.session || !live.is_empty() && !s.handle.session.starts_with("harness:"))
+                            && (s.handle.session == seat_name.session
+                                || (matched.is_some() && !s.handle.session.starts_with("harness:")))
                     });
                     found
                 };
@@ -1707,6 +1741,7 @@ mod tests {
                     .map(|id| crate::adapters::AttestedSession {
                         id,
                         last_activity_ms: None,
+                        title: None,
                     })
                     .collect())
             })
@@ -1971,6 +2006,7 @@ mod tests {
                     .map(|id| crate::adapters::AttestedSession {
                         id,
                         last_activity_ms: None,
+                        title: None,
                     })
                     .collect())
             })
@@ -2636,5 +2672,57 @@ mod tests {
             .seat_in(&upstream, "nav", "abc")
             .expect("the EAR still carries the elder");
         assert_eq!(seat.step, Step::Elder);
+    }
+
+    #[test]
+    fn select_home_session_fails_closed_when_title_set_and_only_unrelated_sessions_exist() {
+        let live = vec![
+            crate::adapters::AttestedSession {
+                id: "ses_telegram_vip".into(),
+                last_activity_ms: Some(9_999_999),
+                title: Some("Telegram: Private Client Chat".into()),
+            },
+            crate::adapters::AttestedSession {
+                id: "ses_other".into(),
+                last_activity_ms: Some(8_888_888),
+                title: None,
+            },
+        ];
+        // Without title pin: picks newest session
+        assert_eq!(
+            select_home_session(&live, None).map(|s| s.id.as_str()),
+            Some("ses_telegram_vip")
+        );
+        // With title pin and NO match: MUST fail closed (None), NEVER hijack Telegram chat!
+        assert!(select_home_session(&live, Some("chorux room seat")).is_none());
+
+        // With matching title present (even older than Telegram chat): picks ONLY the titled seat
+        let mut with_seat = live.clone();
+        with_seat.push(crate::adapters::AttestedSession {
+            id: "ses_chorux_room".into(),
+            last_activity_ms: Some(1_000),
+            title: Some("  chorux room seat  ".into()),
+        });
+        assert_eq!(
+            select_home_session(&with_seat, Some("chorux room seat")).map(|s| s.id.as_str()),
+            Some("ses_chorux_room")
+        );
+    }
+}
+
+/// Choose the home session for `auto_seat_home()`.
+/// Fail-closed when `wanted_title` is `Some`: only sessions whose trimmed title
+/// equals `wanted_title` are eligible; returns `None` rather than falling back
+/// to unrelated sessions (e.g. private Telegram chats on multi-surface pods).
+pub(crate) fn select_home_session<'a>(
+    live: &'a [crate::adapters::AttestedSession],
+    wanted_title: Option<&str>,
+) -> Option<&'a crate::adapters::AttestedSession> {
+    match wanted_title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(wanted) => live
+            .iter()
+            .filter(|s| s.title.as_deref().map(str::trim) == Some(wanted))
+            .max_by_key(|s| s.last_activity_ms.unwrap_or(0)),
+        None => live.iter().max_by_key(|s| s.last_activity_ms.unwrap_or(0)),
     }
 }

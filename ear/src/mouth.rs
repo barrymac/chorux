@@ -432,17 +432,23 @@ impl BudgetTable {
     }
 }
 
-/// One mouth listener: localhost port -> exactly one upstream base URL.
+/// One mouth listener: localhost port -> exactly one upstream base URL,
+/// plus an optional per-universe `(home_room, home_handle)` route parsed from
+/// `--universe PORT=UPSTREAM_URL|ROOM|HANDLE`.
 /// A verbatim, shaped spec — refused at parse, never guessed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct MouthSpec {
     pub(crate) port: u16,
     pub(crate) upstream: String,
+    pub(crate) home_room: Option<String>,
+    pub(crate) home_handle: Option<String>,
 }
 
 pub(crate) fn parse_mouth(spec: &str) -> Result<MouthSpec, String> {
-    let (port, upstream) = spec.split_once('=').ok_or_else(|| {
-        format!("mouth '{spec}': want PORT=UPSTREAM_URL (e.g. 18099=http://host:8080)")
+    let (port, rest) = spec.split_once('=').ok_or_else(|| {
+        format!(
+            "mouth '{spec}': want PORT=UPSTREAM_URL[|ROOM|HANDLE] (e.g. 18099=http://host:8080)"
+        )
     })?;
     let port: u16 = port
         .parse()
@@ -452,6 +458,31 @@ pub(crate) fn parse_mouth(spec: &str) -> Result<MouthSpec, String> {
             "mouth '{spec}': port 0 is no listener — name a localhost port"
         ));
     }
+    let (upstream, home_room, home_handle) = if rest.contains('|') {
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() != 3 {
+            return Err(format!(
+                "mouth '{spec}': per-universe binding requires exact PORT=UPSTREAM_URL|ROOM|HANDLE (got {} '|'-separated segments)",
+                parts.len()
+            ));
+        }
+        let u = parts[0].trim();
+        let room = parts[1].trim();
+        let handle = parts[2].trim();
+        if room.is_empty() || room.contains('@') || room.contains('/') || room.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "mouth '{spec}': invalid per-universe room '{room}' (bare localpart required, no '@', '/', or spaces)"
+            ));
+        }
+        if handle.is_empty() || handle.contains('/') || handle.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "mouth '{spec}': invalid per-universe handle '{handle}' (non-empty, no '/' or spaces)"
+            ));
+        }
+        (u, Some(room.to_string()), Some(handle.to_string()))
+    } else {
+        (rest.trim(), None, None)
+    };
     if !(upstream.starts_with("http://") || upstream.starts_with("https://")) {
         return Err(format!(
             "mouth '{spec}': upstream must be http(s)://… — fail loud, never guess a scheme"
@@ -460,6 +491,8 @@ pub(crate) fn parse_mouth(spec: &str) -> Result<MouthSpec, String> {
     Ok(MouthSpec {
         port,
         upstream: upstream.trim_end_matches('/').to_string(),
+        home_room,
+        home_handle,
     })
 }
 
@@ -2104,6 +2137,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: format!("http://127.0.0.1:{up_port}"),
+                ..Default::default()
             },
             state.clone(),
         )
@@ -2238,6 +2272,7 @@ mod tests {
                     .map(|id| crate::adapters::AttestedSession {
                         id,
                         last_activity_ms: None,
+                        title: None,
                     })
                     .collect())
             })
@@ -2397,6 +2432,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: upstream.clone(),
+                ..Default::default()
             },
             state,
         )
@@ -2451,6 +2487,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: upstream.clone(),
+                ..Default::default()
             },
             state,
         )
@@ -2489,6 +2526,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: upstream.clone(),
+                ..Default::default()
             },
             state,
         )
@@ -2521,6 +2559,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: format!("http://127.0.0.1:{up_port}"),
+                ..Default::default()
             },
             state,
         )
@@ -2548,6 +2587,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: upstream.clone(),
+                ..Default::default()
             },
             state,
         )
@@ -2585,6 +2625,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: upstream.clone(),
+                ..Default::default()
             },
             state,
         )
@@ -2626,6 +2667,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: upstream.clone(),
+                ..Default::default()
             },
             state,
         )
@@ -2660,6 +2702,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: format!("http://127.0.0.1:{up_port}"),
+                ..Default::default()
             },
             state,
         )
@@ -2693,6 +2736,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: upstream.clone(),
+                ..Default::default()
             },
             state,
         )
@@ -2800,6 +2844,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: format!("http://127.0.0.1:{upstream_port}"),
+                ..Default::default()
             },
             state,
         )
@@ -2829,6 +2874,7 @@ mod tests {
             &MouthSpec {
                 port: 0,
                 upstream: upstream.clone(),
+                ..Default::default()
             },
             state,
         )
@@ -2889,5 +2935,28 @@ mod tests {
         assert!(!mcp_tool_response_is_error(
             b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false}}\n\n"
         ));
+    }
+
+    #[test]
+    fn parse_mouth_accepts_per_universe_room_and_handle_and_refuses_malformed() {
+        let plain = parse_mouth("18099=http://room.example:8080/").expect("plain");
+        assert_eq!(plain.port, 18099);
+        assert_eq!(plain.upstream, "http://room.example:8080");
+        assert_eq!(plain.home_room, None);
+        assert_eq!(plain.home_handle, None);
+
+        let routed = parse_mouth(
+            "18100=http://room.example:8080/|ee-swarm|freebeer-dev@staging",
+        )
+        .expect("routed");
+        assert_eq!(routed.port, 18100);
+        assert_eq!(routed.upstream, "http://room.example:8080");
+        assert_eq!(routed.home_room.as_deref(), Some("ee-swarm"));
+        assert_eq!(routed.home_handle.as_deref(), Some("freebeer-dev@staging"));
+
+        assert!(parse_mouth("18100=http://room.example|ee-swarm").is_err());
+        assert!(parse_mouth("18100=http://room.example||nick").is_err());
+        assert!(parse_mouth("18100=http://room.example|bad@room|nick").is_err());
+        assert!(parse_mouth("18100=http://room.example|ee-swarm|").is_err());
     }
 }

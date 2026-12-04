@@ -181,6 +181,7 @@ mod tests {
         AttestedSession {
             id: id.to_string(),
             last_activity_ms: None,
+            title: None,
         }
     }
 

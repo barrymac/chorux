@@ -71,6 +71,7 @@ impl HarnessAdapter for Fifo {
                 Ok(true) => Ok(vec![AttestedSession {
                     id: String::new(),
                     last_activity_ms: None,
+                    title: None,
                 }]),
                 Ok(false) => Ok(Vec::new()),
                 Err(reason) => Err(reason),

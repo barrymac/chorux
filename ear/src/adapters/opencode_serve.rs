@@ -735,6 +735,7 @@ fn parse_session_list(body: &str) -> Result<Vec<AttestedSession>, String> {
             Some(AttestedSession {
                 id: s.get("id").and_then(|i| i.as_str())?.to_string(),
                 last_activity_ms: session_last_activity_ms(s),
+                title: s.get("title").and_then(|t| t.as_str()).map(|t| t.to_string()),
             })
         })
         .collect())

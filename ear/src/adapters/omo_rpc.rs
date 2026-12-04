@@ -185,6 +185,7 @@ impl HarnessAdapter for OmoRpc {
                 .map(|s| AttestedSession {
                     id: token8(&s.owner),
                     last_activity_ms: None,
+                    title: None,
                 })
                 .collect())
         })

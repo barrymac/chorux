@@ -103,6 +103,7 @@ impl HarnessAdapter for PiRpc {
                     // attested session answers it (see liveness::judge).
                     id: String::new(),
                     last_activity_ms: None,
+                    title: None,
                 }]),
                 Ok(false) => Ok(Vec::new()),
                 Err(reason) => Err(reason),

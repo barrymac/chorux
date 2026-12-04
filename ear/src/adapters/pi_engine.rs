@@ -302,6 +302,7 @@ impl PiEngine {
                         Some(AttestedSession {
                             id: row.get("sessionId")?.as_str()?.to_string(),
                             last_activity_ms: None,
+                            title: None,
                         })
                     })
                     .collect());

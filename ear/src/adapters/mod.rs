@@ -37,6 +37,23 @@ pub mod pi_rpc;
 pub struct AttestedSession {
     pub id: String,
     pub last_activity_ms: Option<u64>,
+    pub title: Option<String>,
+}
+
+/// Optional env var pinning exchange-tier `auto_seat_home()` and harness
+/// home-seat spawn-on-wake to one exact session title (e.g.
+/// `CHORUX_HOME_SESSION_TITLE="chorux room seat"`). Fail-closed: when set and
+/// live sessions exist on the serve with different titles (such as private
+/// Telegram user chats), `auto_seat_home()` NEVER falls back to
+/// `max(last_activity_ms)`.
+pub const HOME_SESSION_TITLE_ENV: &str = "CHORUX_HOME_SESSION_TITLE";
+
+/// Returns the trimmed `CHORUX_HOME_SESSION_TITLE` value if set and non-empty.
+pub fn home_session_title() -> Option<String> {
+    std::env::var(HOME_SESSION_TITLE_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub trait HarnessAdapter: Send + Sync {

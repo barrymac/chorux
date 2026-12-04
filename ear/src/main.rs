@@ -640,6 +640,14 @@ async fn main() {
         }
     }
 
+    // Register any explicit per-universe home room/handle routes parsed from
+    // `--universe <port>=<url>|<room>|<handle>` before boot auto-seating runs.
+    for m in &mouths {
+        if let (Some(room), Some(handle)) = (&m.home_room, &m.home_handle) {
+            claims.register_home_route(&m.upstream, room.clone(), handle.clone());
+        }
+    }
+
     // Boot self-recovery & auto-seating: hydrate remembered seats directly from
     // each universe's central durable Redis (/namespace) — zero dependence on
     // host-local seats-journal.jsonl — then re-claim them and auto-seat the
@@ -2427,7 +2435,8 @@ async fn deliver_to_seats(
                 }
                 let direct_only = (addr.named || addr.identity) && !addr.roll_call && !addr.alarm;
                 if direct_only && permit_harness_spawn(&seat.harness, now_ms) {
-                    let title = format!("chorux:{room}:{}", seat.handle.name);
+                    let title = adapters::home_session_title()
+                        .unwrap_or_else(|| format!("chorux:{room}:{}", seat.handle.name));
                     match adapter.spawn_and_deliver(&title, &batch, dead).await {
                         Ok(new_sid) => {
                             eprintln!(
@@ -3478,6 +3487,8 @@ mod tests {
         let mouths = vec![mouth::MouthSpec {
             port: 18099,
             upstream: "http://room-server:30505".to_string(),
+            home_room: None,
+            home_handle: None,
         }];
         let seat = |base: &str, session: Option<&str>| Config {
             base: base.to_string(),
