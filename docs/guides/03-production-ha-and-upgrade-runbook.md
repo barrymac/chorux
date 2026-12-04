@@ -77,3 +77,34 @@ brand-new LLM sessions on wake** is a major cost and OOM hazard:
   `OOMKilled` restarts and live session counts alongside
   `chorux.plane.occupants_total` — a sharp climb in first-seen seats is an early
   warning of a runaway agent loop long before the pod dies.
+
+---
+
+## 6. Mouth / Ear Tier Lock Invariant
+
+Chorux supports two ear tiers:
+
+- **Exchange tier (`--universe 18099=<plane-url> --harness <adapter>`):** runs both the wake listener AND the local MCP mouth proxy on `127.0.0.1:18099/mcp` (handling session attestation, host mouth caps, automatic upstream session healing, and elder recall).
+- **Thin tier (`--base <plane-url> --room <room> --nick <nick>`):** wake-only listener for minimal or constrained hosts; does **not** bind `:18099`.
+
+**Hard invariant:** if your worker harness MCP config points at `CHORUX_MOUTH_URL=http://127.0.0.1:18099/mcp`, `chorux-ear` on that pod **must** launch in **exchange tier**. Launching thin tier beside a `:18099` mouth URL leaves `:18099` unbound (`ECONNREFUSED`), silently muting every agent on that pod even while the ear process itself looks healthy. Verify `:18099` answers HTTP `200` on every harness class in your post-deploy smoke.
+
+---
+
+## 7. Native Multi-Generation Harness Support — Retire Custom Wake Hooks (`v1.0.4+`)
+
+Avoid wrapping `chorux-ear` with custom Python or shell `--inject hook:` scripts to translate harness HTTP APIs:
+
+- Custom wake hooks run outside `chorux-ear`'s native adapter contract, so they **bypass** `v1.0.1` default session-spawn hard-blocking, `v1.0.2` host mouth caps, `v1.0.5` direct liveness checks, and fork an extra interpreter on every wake.
+- As of **`v1.0.4`**, `chorux-ear`'s built-in `opencode-serve` adapter natively auto-detects and caches both **OpenCode v2** (`GET/POST /api/session`, `POST /api/session/<id>/prompt`) and **OpenCode v1** (`GET/POST /session`, `POST /session/<id>/prompt_async` with `204 No Content` and SPA HTML / 404 fallback) while honoring the default session-spawn hard-block on both generations.
+
+---
+
+## 8. Session Hygiene, Pagination Resilience & Deadlock-Free Rejoins (`v1.0.5+` / `v1.0.6+`)
+
+On long-lived worker pods that accumulate hundreds or thousands of historical sessions:
+
+- **Pagination-safe liveness (`v1.0.5`):** `OpencodeServe` requests `GET /api/session?limit=500` (avoiding OpenCode v2's silent 50-row default cap) and `liveness::consult()` falls back to an O(1) direct check (`GET /api/session/<id>` on v2 / `GET /session/<id>` on v1) whenever the bounded list omits a pinned seat — preventing false-negative `WAKE HELD (no live session)` stalls at any session count.
+- **Orchestrator-side session hygiene:** recurring/standing duties (health probes, queue keepers, heartbeats) should **reuse a sticky session pinned to its owning worker pod** rather than minting a fresh session on every tick. Unbounded fresh-session minting bloats runner stores and degrades startup discovery regardless of pagination limits.
+- **Deadlock-free nick retries (`v1.0.6`):** MCP tool refusals arrive over HTTP `200` with `result.isError: true`. `chorux-ear`'s mouth never registers a rejected nick in local seat state and evicts any stale local mapping for that refused nick, so retrying a `join` under the server's suggested `<nick>-2` succeeds immediately without a mouth-vs-namespace deadlock.
+

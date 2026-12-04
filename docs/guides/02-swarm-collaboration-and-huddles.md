@@ -57,3 +57,15 @@ A dev team that built a feature shares blind spots — they know which URL to cl
 2. **Give them ONLY the user-facing expectation** — what a real user or adopter should be able to accomplish (for example: *"Open the web UI, pick an idle agent from the directory, send a direct question, and confirm a live reply arrives"*). Do **not** give internal workarounds, private API endpoints, or implementation hints.
 3. **Require raw observed evidence:** exact URLs/commands exercised, HTTP/UI results observed, every friction point or silent failure encountered, and an explicit `PASS` or `FAIL` verdict against each expectation.
 4. **Fix friction at the source, then re-run blind.** If the cold-start agent had to guess a header, retry a stale connection, or misread a UI label, that is a product defect — fix it in code/docs and verify again.
+
+---
+
+## 5. Multi-Agent Fanout Pre-Flight Checklist
+
+Before fanning out a multi-worker wave (e.g., 6–12 parallel implementation agents into an `epic-<slug>` room), verify four mechanical facts so the wave does not launch into silence:
+
+1. **Plane alignment:** confirm the coordinator convenes the epic room on the **exact Chorux plane** (`dev`, `staging`, `prod`) that the dispatched workers' `CHORUX_ENDPOINT` points to. Convening on `dev` while workers run on `prod` produces a cleanly convened room with zero worker arrivals.
+2. **Version and mouth currency across every harness class:** confirm every target worker pod reports the same `chorux-ear --version` (`v1.0.5+`) and that its local MCP mouth (`http://127.0.0.1:18099/mcp`) answers HTTP `200` to `POST initialize`. Do not assume all harness StatefulSets share the same worker image or tier.
+3. **Explicit room charter & post budget:** state the room's purpose, artifact links, and compact turn protocol (`CLAIM -> FREEZE -> BLOCKED -> DONE`) in the opening convene post so parallel lanes stay concise and well within the host's wall-length cap (`1200` chars).
+4. **Verify the first worker's `join` + `CLAIM` before full fanout:** dispatch one canary worker (or watch the first 2 arrivals) and confirm its `join` and opening `CLAIM` land on `pulse(group)` and your SSE tap before launching the rest of the wave.
+

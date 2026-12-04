@@ -362,6 +362,40 @@ impl Registry {
         Ok(())
     }
 
+    /// Evict a single stale seat for `(universe, room, session)` when the
+    /// upstream room server refused a `join` under `name` (e.g., namespace
+    /// recorded `name` as `session: unknown` and suggested `name-2`). Prevents
+    /// a mouth-vs-namespace deadlock where the server refuses `name` while the
+    /// local mouth refuses `name-2` ("already holds name").
+    pub fn evict_room_seat(
+        &mut self,
+        universe: &str,
+        room: &str,
+        session: &str,
+        name: &str,
+        now_ms: u64,
+    ) -> bool {
+        let key: SeatKey = (universe.to_string(), room.to_string(), session.to_string());
+        let matches = self
+            .seats
+            .get(&key)
+            .map(|s| s.handle.name == name)
+            .unwrap_or(false);
+        if !matches {
+            return false;
+        }
+        self.seats.remove(&key);
+        self.missing_since_ms.remove(&key);
+        self.journal(&Record::Released {
+            universe: universe.to_string(),
+            room: room.to_string(),
+            session: session.to_string(),
+            at_ms: now_ms,
+            reason: format!("upstream refused join for '{name}'"),
+        });
+        true
+    }
+
     /// Any life returns EVERY seat the session holds to Active and refreshes
     /// their clock (presence is the session's, not one room's). A life with no
     /// seat is refused: the ear never seats on anyone's behalf.
@@ -815,5 +849,40 @@ mod tests {
         let r5 = reg.reconcile("pi-engine", &[], 90_000);
         assert!(matches!(r5.as_slice(), [Reconcile::Released(_)]));
         assert!(reg.seat_in("u", "mesh-sight", "ses-tui-1").is_none());
+    }
+
+    #[test]
+    fn evict_room_seat_clears_refused_nick_and_allows_retry_under_new_name() {
+        let path = temp_path("evict-refused-nick");
+        let _ = std::fs::remove_file(&path);
+        let old = SeatName {
+            name: "ops-agent".into(),
+            session: "ses_abc".into(),
+        };
+        let suggested = SeatName {
+            name: "ops-agent-2".into(),
+            session: "ses_abc".into(),
+        };
+        {
+            let mut reg = Registry::new(decay(), Some(path.clone()));
+            reg.register_with_wire("u", "opt-room", "opencode2", &old, true, 1_000)
+                .unwrap();
+            // Attempting a different name while old is still held is refused
+            assert!(reg
+                .register_with_wire("u", "opt-room", "opencode2", &suggested, true, 1_500)
+                .is_err());
+            // Upstream refuses `ops-agent` -> evict clears stale mapping
+            assert!(reg.evict_room_seat("u", "opt-room", "ses_abc", "ops-agent", 2_000));
+            assert!(!reg.evict_room_seat("u", "opt-room", "ses_abc", "ops-agent", 2_001));
+            // Retry under server-suggested `ops-agent-2` now succeeds cleanly
+            reg.register_with_wire("u", "opt-room", "opencode2", &suggested, true, 2_500)
+                .unwrap();
+        }
+        let reloaded = Registry::load(decay(), &path).unwrap();
+        let seat = reloaded
+            .seat_in("u", "opt-room", "ses_abc")
+            .expect("new seat survives journal replay");
+        assert_eq!(seat.handle.name, "ops-agent-2");
+        let _ = std::fs::remove_file(&path);
     }
 }

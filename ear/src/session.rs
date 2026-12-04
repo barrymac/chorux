@@ -456,6 +456,20 @@ impl Claims {
             .register_with_wire(universe, room, harness, handle, bare_handle, now_ms)
     }
 
+    pub fn evict_room_seat(
+        &self,
+        universe: &str,
+        room: &str,
+        session: &str,
+        name: &str,
+        now_ms: u64,
+    ) -> bool {
+        self.registry
+            .lock()
+            .expect("registry poison")
+            .evict_room_seat(universe, room, session, name, now_ms)
+    }
+
     pub fn seat_by_handle(&self, universe: &str, room: &str, handle: &str) -> Option<SeatName> {
         self.registry
             .lock()

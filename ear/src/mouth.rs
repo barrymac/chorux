@@ -1004,25 +1004,56 @@ async fn handle_request(
                         healed_sessions,
                     )
                     .await?;
-                    if resp.status().is_success() {
-                        if let Err(e) = claims.register_join_with_wire(
+                    // MCP JSON-RPC tool refusals ride HTTP 200 with
+                    // `result.isError: true` or top-level `error`. Never
+                    // register a rejected nick in local seat state — and evict
+                    // any stale local seat for that refused nick so retrying
+                    // under a server-suggested `-2` nick cannot deadlock.
+                    let status = resp.status();
+                    let (parts, body) = resp.into_parts();
+                    let resp_bytes = match body.collect().await {
+                        Ok(c) => c.to_bytes(),
+                        Err(_) => Bytes::new(),
+                    };
+                    let upstream_refused =
+                        !status.is_success() || mcp_tool_response_is_error(&resp_bytes);
+                    if upstream_refused {
+                        if claims.evict_room_seat(
                             upstream,
                             &hc.group,
-                            &harness,
-                            &name,
-                            bare_handle,
+                            &name.session,
+                            &name.name,
                             now,
                         ) {
-                            eprintln!("chorux-ear: MOUTH REFUSAL [seat] {e}");
-                            return Ok(refusal_for(
-                                &body_bytes,
-                                &headers,
-                                "one-name-per-room",
-                                format!("mouth refusal (seat): {e}"),
-                            ));
+                            eprintln!(
+                                "chorux-ear: evicted stale local seat '{}' for session '{}' in '{}' after upstream join refusal",
+                                name.name, name.session, hc.group
+                            );
                         }
+                    } else if let Err(e) = claims.register_join_with_wire(
+                        upstream,
+                        &hc.group,
+                        &harness,
+                        &name,
+                        bare_handle,
+                        now,
+                    ) {
+                        eprintln!("chorux-ear: MOUTH REFUSAL [seat] {e}");
+                        return Ok(refusal_for(
+                            &body_bytes,
+                            &headers,
+                            "one-name-per-room",
+                            format!("mouth refusal (seat): {e}"),
+                        ));
                     }
-                    return Ok(resp);
+                    return Ok(Response::from_parts(
+                        parts,
+                        Full::new(resp_bytes)
+                            .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> {
+                                match never {}
+                            })
+                            .boxed(),
+                    ));
                 }
                 // say/sayTo ride the session's claim (E4ii): say-as-held is
                 // true per session, not per process. A session the ear holds
@@ -1289,6 +1320,40 @@ async fn augment_initialize_response(resp: Response<CBody>, addendum: &str) -> R
             .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
             .boxed(),
     )
+}
+
+/// True when an MCP JSON-RPC response (plain JSON or SSE `data:` frame)
+/// reports either a JSON-RPC `error` object or a tool refusal (`result.isError: true`).
+fn mcp_tool_response_is_error(body: &[u8]) -> bool {
+    let check_json = |s: &str| -> bool {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else {
+            return false;
+        };
+        if v.get("error").is_some_and(|e| !e.is_null()) {
+            return true;
+        }
+        v.pointer("/result/isError")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+    };
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if check_json(trimmed) {
+        return true;
+    }
+    for line in trimmed.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            if check_json(rest.trim()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_stale_session_error(status: StatusCode, body: &[u8]) -> bool {
@@ -2805,5 +2870,24 @@ mod tests {
         assert!(is_stale_session_error(StatusCode::BAD_REQUEST, b"Unknown session id"));
         assert!(!is_stale_session_error(StatusCode::BAD_REQUEST, b"Invalid Accept headers"));
         assert!(!is_stale_session_error(StatusCode::OK, b"ok"));
+    }
+
+    #[test]
+    fn mcp_tool_response_is_error_detects_json_and_sse_errors() {
+        assert!(mcp_tool_response_is_error(
+            br#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"try -2"}]}}"#
+        ));
+        assert!(mcp_tool_response_is_error(
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"refused"}}"#
+        ));
+        assert!(mcp_tool_response_is_error(
+            b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}}\n\n"
+        ));
+        assert!(!mcp_tool_response_is_error(
+            br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"formed\":false}"}]}}"#
+        ));
+        assert!(!mcp_tool_response_is_error(
+            b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false}}\n\n"
+        ));
     }
 }
