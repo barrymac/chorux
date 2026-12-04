@@ -1034,6 +1034,7 @@ async fn handle_request(
     // it passes through untouched and the ear seats nothing on its behalf (a
     // lane nick can therefore never be CLAIMED through an ear).
     let mut ride: Option<String> = None;
+    let mut ride_claim: Option<(String, String)> = None;
     let mut forward_upstream = upstream.to_string();
     let mut forward_body = body_bytes.clone();
     if method == Method::POST {
@@ -1161,12 +1162,12 @@ async fn handle_request(
                     } else {
                         join_body
                     };
-                    let resp = forward(
+                    let mut resp = forward(
                         client,
                         &seat_universe,
                         &method,
                         &headers,
-                        wire_body,
+                        wire_body.clone(),
                         Some(&conn.mcp_session_id),
                         healed_sessions,
                     )
@@ -1176,12 +1177,41 @@ async fn handle_request(
                     // register a rejected nick in local seat state — and evict
                     // any stale local seat for that refused nick so retrying
                     // under a server-suggested `-2` nick cannot deadlock.
-                    let status = resp.status();
-                    let (parts, body) = resp.into_parts();
-                    let resp_bytes = match body.collect().await {
+                    // If upstream reports 404/Session-not-found (server roll,
+                    // reap, or HA replica hop), evict the cached claim conn,
+                    // mint a fresh one, and replay the join once cleanly.
+                    let mut status = resp.status();
+                    let (mut parts, body) = resp.into_parts();
+                    let mut resp_bytes = match body.collect().await {
                         Ok(c) => c.to_bytes(),
                         Err(_) => Bytes::new(),
                     };
+                    if is_stale_session_error(status, &resp_bytes) {
+                        claims.evict_conn(&seat_universe, &name.session);
+                        eprintln!(
+                            "chorux-ear: mouth: evicted stale claim session on {seat_universe} for '{}' — re-opening and replaying join",
+                            name.session
+                        );
+                        if let Ok(fresh_conn) = claims.conn_for(&seat_universe, &name.session).await {
+                            resp = forward(
+                                client,
+                                &seat_universe,
+                                &method,
+                                &headers,
+                                wire_body,
+                                Some(&fresh_conn.mcp_session_id),
+                                healed_sessions,
+                            )
+                            .await?;
+                            status = resp.status();
+                            let (p2, b2) = resp.into_parts();
+                            parts = p2;
+                            resp_bytes = match b2.collect().await {
+                                Ok(c) => c.to_bytes(),
+                                Err(_) => Bytes::new(),
+                            };
+                        }
+                    }
                     let upstream_refused =
                         !status.is_success() || mcp_tool_response_is_error(&resp_bytes);
                     if upstream_refused {
@@ -1299,6 +1329,7 @@ async fn handle_request(
                     match state.claims.conn_for(&seat_universe, &name.session).await {
                         Ok(conn) => {
                             ride = Some(conn.mcp_session_id);
+                            ride_claim = Some((seat_universe.clone(), name.session.clone()));
                             if gateway_routed {
                                 forward_upstream = seat_universe;
                                 forward_body = strip_universe_arg(&body_bytes);
@@ -1353,13 +1384,15 @@ async fn handle_request(
             // refusal never spends anybody's budget. forward's error type
             // is Infallible by construction, so expect is load-bearing, not
             // a panic path.
-            let resp = forward(
+            let resp = forward_with_claim_heal(
                 client,
                 &forward_upstream,
                 &method,
                 &headers,
                 forward_body,
                 ride.as_deref(),
+                ride_claim.as_ref(),
+                state.claims.as_ref(),
                 healed_sessions,
             )
             .await
@@ -1399,13 +1432,15 @@ async fn handle_request(
         return Ok(resp);
     }
 
-    forward(
+    forward_with_claim_heal(
         client,
         &forward_upstream,
         &method,
         &headers,
         forward_body,
         ride.as_deref(),
+        ride_claim.as_ref(),
+        state.claims.as_ref(),
         healed_sessions,
     )
     .await
@@ -1544,6 +1579,82 @@ fn is_stale_session_error(status: StatusCode, body: &[u8]) -> bool {
             || low.contains("invalid session");
     }
     false
+}
+
+/// True when an upstream MCP tool response refused a `say`/`sayTo` because the
+/// upstream connection lost its seat claim (e.g. after a plane roll or HA
+/// replica hop) while this ear still attests the live session locally.
+fn is_say_as_held_refusal(body: &[u8]) -> bool {
+    if !mcp_tool_response_is_error(body) {
+        return false;
+    }
+    let low = String::from_utf8_lossy(body).to_ascii_lowercase();
+    low.contains("does not hold") || low.contains("say-as-held")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_with_claim_heal(
+    client: &reqwest::Client,
+    upstream: &str,
+    method: &Method,
+    headers: &hyper::header::HeaderMap,
+    body: Bytes,
+    session_id: Option<&str>,
+    ride_claim: Option<&(String, String)>,
+    claims: &crate::session::Claims,
+    healed_sessions: &Mutex<HashMap<String, String>>,
+) -> Result<Response<CBody>, Infallible> {
+    let resp = forward(
+        client,
+        upstream,
+        method,
+        headers,
+        body.clone(),
+        session_id,
+        healed_sessions,
+    )
+    .await?;
+    let Some((claim_universe, claim_session)) = ride_claim else {
+        return Ok(resp);
+    };
+    let status = resp.status();
+    let (parts, resp_body) = resp.into_parts();
+    let resp_bytes = match resp_body.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => Bytes::new(),
+    };
+    if is_stale_session_error(status, &resp_bytes) || is_say_as_held_refusal(&resp_bytes) {
+        eprintln!(
+            "chorux-ear: mouth: claim connection stale/dropped on {claim_universe} for '{claim_session}' (HTTP {}) — evicting, reasserting seats, and replaying once",
+            status.as_u16()
+        );
+        if let Ok((fresh_conn, rooms)) = claims
+            .reopen_and_reassert(claim_universe, claim_session, crate::session::now_ms())
+            .await
+        {
+            eprintln!(
+                "chorux-ear: mouth: re-opened claim on {claim_universe} for '{claim_session}', reasserted {} room(s) {:?}",
+                rooms.len(),
+                rooms
+            );
+            return forward(
+                client,
+                upstream,
+                method,
+                headers,
+                body,
+                Some(&fresh_conn.mcp_session_id),
+                healed_sessions,
+            )
+            .await;
+        }
+    }
+    Ok(Response::from_parts(
+        parts,
+        Full::new(resp_bytes)
+            .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
+            .boxed(),
+    ))
 }
 
 async fn reinitialize_upstream(client: &reqwest::Client, upstream: &str) -> Option<String> {
@@ -3158,5 +3269,27 @@ mod tests {
             stripped.pointer("/params/arguments/text").and_then(|v| v.as_str()),
             Some("hello world")
         );
+    }
+
+    #[test]
+    fn detects_say_as_held_and_stale_session_refusals_for_claim_heal() {
+        assert!(is_stale_session_error(
+            StatusCode::NOT_FOUND,
+            b"Session not found: 532257b8-e2c9-451e-b0c1-3677ebadf395"
+        ));
+        assert!(is_stale_session_error(
+            StatusCode::BAD_REQUEST,
+            b"unknown session"
+        ));
+        assert!(!is_stale_session_error(StatusCode::OK, b"ok"));
+
+        let held_sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"say-as-held refused: this connection does not hold 'ontic-strategy-policorp'\"}]}}\n\n";
+        assert!(is_say_as_held_refusal(held_sse));
+
+        let ok_sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n";
+        assert!(!is_say_as_held_refusal(ok_sse));
+
+        let other_err = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"no such group: foo\"}]}}";
+        assert!(!is_say_as_held_refusal(other_err));
     }
 }

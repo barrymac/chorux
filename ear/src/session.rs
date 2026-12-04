@@ -364,6 +364,66 @@ impl Claims {
         }
     }
 
+    /// Drop a cached upstream connection for `(upstream, session)` — called by
+    /// the mouth when the upstream daemon reports `404 Session not found` after
+    /// a server roll, reap, or HA replica failover so the next `conn_for` mints
+    /// a fresh upstream session instead of wedging on the dead id.
+    pub fn evict_conn(&self, upstream: &str, session: &str) -> bool {
+        self.conns
+            .lock()
+            .expect("conns poison")
+            .remove(&(upstream.to_string(), session.to_string()))
+            .is_some()
+    }
+
+    /// Re-open a fresh upstream connection for `(upstream, session)` and
+    /// re-assert every non-retired seat that session currently holds in
+    /// `upstream` (active, idle, or elder). Used when a live session's `say` or
+    /// `sayTo` hits a stale `404 Session not found` or `say-as-held` drop after
+    /// an upstream plane roll or HA replica failover.
+    pub async fn reopen_and_reassert(
+        &self,
+        upstream: &str,
+        session: &str,
+        now_ms: u64,
+    ) -> Result<(SessionConn, Vec<String>), String> {
+        let seated: Vec<(String, String, String)> = {
+            let reg = self.registry.lock().expect("registry poison");
+            reg.seats_for(session)
+                .into_iter()
+                .filter(|s| s.universe == upstream)
+                .map(|s| (s.room.clone(), s.wire_handle(), s.harness.clone()))
+                .collect()
+        };
+        self.evict_conn(upstream, session);
+        let conn = self.conn_for(upstream, session).await?;
+        let mut reasserted = Vec::new();
+        for (room, wire_handle, harness) in &seated {
+            let body = join_body_with_harness(room, wire_handle, session, Some(harness));
+            match self
+                .client
+                .post(format!("{upstream}/mcp"))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-session-id", &conn.mcp_session_id)
+                .body(body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => reasserted.push(room.clone()),
+                Ok(resp) => eprintln!(
+                    "chorux-ear: mouth heal: reassert '{wire_handle}' in '{room}' on {upstream} returned HTTP {}",
+                    resp.status().as_u16()
+                ),
+                Err(e) => eprintln!(
+                    "chorux-ear: mouth heal: reassert '{wire_handle}' in '{room}' on {upstream} failed: {e}"
+                ),
+            }
+        }
+        let _ = self.life(session, now_ms);
+        Ok((conn, reasserted))
+    }
+
     /// The connection that holds this session's claim in this universe: the
     /// one already held, or a fresh one (`initialize`, then the room's
     /// `Mcp-Session-Id` kept verbatim). A universe that does not name the

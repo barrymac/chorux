@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "it.coining"
-version = "1.0.8"
+version = "1.0.9"
 description = "The fleet coordination-signal plane — chorus + x. It's just a chat room."
 
 java {
