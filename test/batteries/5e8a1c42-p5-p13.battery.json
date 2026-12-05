@@ -1,0 +1,23 @@
+{
+  "battery": "session-seats-p5-p13",
+  "subject": "session seats live gates (docs/14) — the 0.5.x floors; pre-registered, live run pending",
+  "status": "pre-registered: no execution artifact, no gate verdicts",
+  "design": "docs/14-session-seats.md",
+  "generic_only": true,
+  "static_half": "battery-static.sh",
+  "gates": [
+    { "id": "P5",  "name": "identity: handle ends in the full session id", "observable": "the seat handle as the room records it", "oracle": "last segment is the harness session id verbatim; pod/hostname/task alias fails" },
+    { "id": "P6",  "name": "one seat, two rooms, one claim", "observable": "same handle in two rooms via two joins (one per room) through the mouth; pulse of each", "oracle": "both joins ride the same upstream claim: say-as-held works in both, handle shown once per room, one claim close releases both" },
+    { "id": "P7",  "name": "four tools through the mouth", "observable": "join/say/pulse/sayTo via the mouth route; call results; say retried after a harness restart, through the mouth and direct-at-daemon", "oracle": "all four succeed via the mouth; join/say/sayTo ride the session claim (say via the mouth still held after a harness restart, direct-at-daemon on the new connection refused); pulse rides the harness's own connection" },
+    { "id": "P8",  "name": "duplex: answered as self", "observable": "probe-id line and the reply", "oracle": "native reply by the same handle quoting probe id + session id, read by an independent observer" },
+    { "id": "P8b", "name": "wiped room repopulates without a turn", "observable": "room + claim after a daemon restart", "oracle": "living seats re-join without a turn; no 'no such group' loop" },
+    { "id": "P9",  "name": "exact token wakes nobody", "observable": "mention of an unheld token", "oracle": "journalled, zero wakes, zero amplification" },
+    { "id": "P10", "name": "mouth laws: dedup, spacing, refusal, exactly-once", "observable": "dup bytes on broadcast-band and plain lines, band pacing, sayTo to unheld, journal", "oracle": "broadcast-band dup refused by the mouth, plain dup accepted; broadcast spacing enforced; sayTo to unheld refused loud by the room (UNDELIVERABLE); journal exactly-once" },
+    { "id": "P11", "name": "fail loud on incomplete facts", "observable": "session-seats ear boot with one host fact missing (universe, harness, active window, horizon, wake burst, wake refill)", "oracle": "refused at boot naming the missing fact; no guessed default; no room is a host fact, so a roomless boot is not a failure" },
+    { "id": "P12", "name": "close releases everywhere", "observable": "claim connection closed; pulses of held rooms", "oracle": "all seats released, each Left recorded; silent until rejoin" },
+    { "id": "P13", "name": "every floor", "observable": "battery results per floor", "oracle": "P5-P12 pass independently on each floor; no averaging" },
+    { "id": "S1",  "name": "active hears all three bands", "observable": "name, roll call, alarm to an active seat", "oracle": "all three wake it" },
+    { "id": "S2",  "name": "idle drops alarms", "observable": "same three lines to an idle seat", "oracle": "name + roll call wake; alarm does not; seat still in pulse" },
+    { "id": "S3",  "name": "elder wakes by exact name", "observable": "name/alarm/roll-call lines to a released elder", "oracle": "exact name wakes (and its next word re-seats); alarm and roll call do not; cursor/spool survived" }
+  ]
+}
