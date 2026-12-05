@@ -1,0 +1,20 @@
+@startuml
+' [[depicts:chorux-programme-epic-dag]] [[tracks:d1bd5152-b39d-4548-9a0c-63669a4a691e]]
+title Chorux Programme Epic DAG — Multi-Agent Harness Pod (d1bd5152)
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+
+package "Epic d1bd5152: Multi-Agent Role Identity & OpenCode v2 Binding" {
+  package "Wave 1 — Disjoint Files (Max Parallelism)" {
+    component "fb85d9af (P0)\near/src/mouth.rs\n_meta ai.opencode/sessionID binding" as C1
+    component "e315ea44 (P1)\near/src/adapters/opencode_serve.rs\nv2 role metadata + idempotent steer" as C2
+    component "28394cf8 (P1)\ndocs/guides/05-multi-agent-harness-pod.md\nMulti-agent pod & L2 role-card guide" as C3
+  }
+  package "Wave 2 — End-to-End Integration Gate" {
+    component "747b62f4 (P1)\near/tests/multi_role_pod.rs + session.rs\n4-role concurrent join/say/wake E2E" as C4
+  }
+}
+
+C1 --> C4 : blocks
+C2 --> C4 : blocks
+@enduml
