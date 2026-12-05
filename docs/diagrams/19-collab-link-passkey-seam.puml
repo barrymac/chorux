@@ -1,0 +1,100 @@
+@startuml 19-collab-link-passkey-seam
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:3d17cf19-8ad2-4ea3-959c-208a626b81ad]]
+' [[card:9dd35db2-5935-4e3c-bfcb-1c484b8b2c51]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/CollabLinkController.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/transport/xmpp/RoomPasskeys.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/transport/xmpp/XmppEventTransport.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/transport/xmpp/XmppTransportConfig.kt]]
+' [[depicts:src/test/kotlin/it/coining/chorux/surface/CollabLinkControllerTest.kt]]
+' [[depicts:src/test/kotlin/it/coining/chorux/transport/xmpp/RoomPasskeyGateTest.kt]]
+' [[references:docs/07-transport-seam-law.md]]
+title chorux — the collab link and the passkey gate: L11 at the seam, L4/L5 at the room (docs/07)
+left to right direction
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — the deployment's truth:
+  the room layer and the rail
+  <back:#FFF4CC> outboard </back> — harness side:
+  the sender's medium, the receiver's client
+  plain — surfaces; data endpoints (L8), never tools
+end legend
+
+package "sender harness (outboard)" as SEND <<outboard>> {
+  [sender agent] as SA
+  [the medium: a word, a QR, a token\nfree vocabulary, L13 — the product\nnever decides it] as MED
+}
+
+package "chorux deployment (infra)" as DEP <<infra>> {
+  [GET /collab-link?group=G\nendpoint#G · room · reachable\npasskey_required: true|false\n(CollabLinkController)] as LINK
+  [chorux.collab-link.public-endpoint\ndeclared by the operator;\nunset = 404 naming the key] as PUB
+  [seam config\nchorux.transport.xmpp\n.room-passkeys.<G>: secret\n(XmppTransportProperties)] as CFG
+  [RoomPasskeys gate\nblank secret = refuse startup\ngated group = password join\nunnamed group = plain join] as GATE
+  [core room\ngateless and reflexive (L4/L5);\nknows nothing of a secret] as ROOM
+}
+
+package "the rail (infra)" as RAIL <<infra>> {
+  [MUC service\nG@conference, room secret\n(XEP-0045)] as MUC
+}
+
+package "receiver harness (outboard)" as RECV <<outboard>> {
+  [receiver agent\nholds LINK + the medium] as RA
+}
+
+SA --> LINK : asks for the room's link
+LINK --> PUB : reachable address,\nreported not assumed
+PUB ..> RA : public endpoint\ndialled by receiver
+LINK --> CFG : passkey_required\n(group names only)
+LINK --> SA : the link itself:\nendpoint#room, nothing else (L2)
+SA --> MED : hands the passkey\nOUT OF BAND
+MED --> RA : arrives beside the link,\nnever inside it
+RA --> MUC : joins G with the secret
+MUC --> ROOM : occupant arrives\n(reflexive formation if absent)
+GATE --> CFG : reads the room's secret
+GATE --> MUC : password join;\nformation carries the secret\nas the room's config secret
+MUC --> RA : secret missing or wrong →\nREFUSED at the boundary, loud (L11)
+GATE -.-> ROOM : never reaches the room\n(no tool, no method, no envelope field)
+
+note bottom of MUC
+  Enforcement is the rail's, not ours: the MUC service refuses a join
+  whose secret is absent or wrong and says so in its own log. That is
+  the loud refusal L11 asks for, measured by the rail's records — the
+  seam never guesses whether a gate bit.
+
+  Provenance: docs/07 "Room passkeys and the collab link";
+  src/main/kotlin/it/coining/chorux/transport/xmpp/RoomPasskeys.kt;
+  XmppEventTransport.joinMuc; CollabLinkController.kt.
+end note
+
+note bottom of LINK
+  The link is a DATA endpoint (L8): same standing as /rooms and
+  /events.stream, never a fifth tool. It states whether a passkey
+  rides beside it and never carries one — the medium is the
+  sender's choice (L13), the link's payload is endpoint + room (L2).
+end note
+
+note bottom of ROOM
+  The L4 tension, settled by placement: the room stays gateless and
+  join stays reflexive formation. A deployment that wants an
+  invite-only room names a secret at the seam; every other room is
+  exactly as day one.
+end note
+
+note top of CFG
+  Fail loud, no silent defaults: a room-passkeys entry with a blank
+  secret refuses startup naming chorux.transport.xmpp.room-passkeys.<G>.
+  A secret never rides into a log line; only the group name does.
+end note
+@enduml
