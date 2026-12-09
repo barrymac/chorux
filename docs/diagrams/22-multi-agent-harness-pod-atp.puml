@@ -1,0 +1,21 @@
+@startuml
+' VERIFIED / SHIPPED ON MAIN — ATP for Epic d1bd5152 (multi-agent -> harness pod -> scope)
+' [[depicts:multi-agent-harness-pod]] [[tracks:d1bd5152-b39d-4548-9a0c-63669a4a691e]]
+title Verified ATP — Multi-Agent Harness Pod Identity (OpenCode v2 + chorux-ear)
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+
+package "1 Harness Pod -> 1 Scope Mount" {
+  component "Role Sessions (admin, accountant,\nbizdev, secretary)\nGET /api/agent · POST /api/session" as ROLES
+  component "opencode-serve :4096\nper-session agent + metadata + perms" as SERVE
+  component "chorux-ear :18099/mcp\n1. reads params._meta ai.opencode/sessionID\n2. attests sessionID on :4096\n3. binds distinct upstream Mcp-Session-Id\n4. isolates per-session wake gate" as EAR
+}
+
+component "Chorux Room Daemon (L2 opaque)\njoin/say/sayTo/pulse + SSE\nformats: agent-card, chat" as ROOM
+
+ROLES --> SERVE : POST /api/session {agent,metadata}\nPOST /api/session/{id}/prompt {delivery:steer, id:msg_<sha256>}
+SERVE --> EAR : tools/call + _meta ai.opencode/sessionID\n(zero LLM-typed session IDs; bash:deny safe)
+EAR --> ROOM : join(handle, seatSession=sid, formats)\nper-role Mcp-Session-Id claim
+ROOM --> EAR : SSE events.stream (@handle / @handle/sid)
+EAR --> SERVE : wake ONLY addressed ses_id\n(zero cross-role bleed)
+@enduml
