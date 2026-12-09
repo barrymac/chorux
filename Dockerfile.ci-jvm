@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+#
+# Pre-baked JVM / Gradle CI runner image for chorux (JDK 21 + Gradle 9).
+#
+# Pre-installs python3, PyYAML, curl, ca-certificates, jq, and git (eliminating
+# per-step apt-get runs across verify, daemon-jar, e2e, and release legs) and
+# pre-warms GRADLE_USER_HOME=/opt/gradle-cache with all Gradle wrapper, Kotlin,
+# Groovy, Clojure, Spring Boot, and JUnit dependencies.
+#
+# Re-bake only when build.gradle.kts, gradle/wrapper/gradle-wrapper.properties,
+# or the JDK/Gradle major version changes (bump image tag v1 -> v2).
+
+FROM gradle:9-jdk21
+
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends python3 python3-yaml curl ca-certificates jq git \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV GRADLE_USER_HOME=/opt/gradle-cache
+
+WORKDIR /tmp/ci-warmup
+COPY gradlew gradlew
+COPY gradle gradle
+COPY build.gradle.kts settings.gradle.kts gradle.properties* ./
+
+RUN set -eu; \
+    chmod +x gradlew; \
+    mkdir -p src/main/kotlin src/test/kotlin src/test/groovy; \
+    ./gradlew --no-daemon dependencies testClasses -q; \
+    rm -rf /tmp/ci-warmup /opt/gradle-cache/daemon
+
+WORKDIR /

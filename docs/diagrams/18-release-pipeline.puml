@@ -1,0 +1,50 @@
+@startuml release-pipeline
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:f4e9a02c-3b81-4c5e-9a71-8d2f4b17c6a5]]
+' [[card:bec2ae0d-592a-45d4-b15c-0937b4dd833c]]
+' [[depicts:.woodpecker.yml]]
+' [[depicts:build.gradle.kts]]
+' [[depicts:ci/kaniko-run.sh]]
+' [[depicts:ci/release-config-control.sh]]
+' [[depicts:ci/security-scan.sh]]
+' [[references:docs/diagrams/bootstrap-journal-stance.puml]]
+' [[references:docs/diagrams/alert-report-destination.puml]]
+title The release pipeline — the test gate before the build
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — build & artifact registry
+  <back:#FFF4CC> outboard </back> — trigger, pipeline & test gate
+end legend
+participant "git tag" as T <<outboard>>
+queue "pipeline" as P <<outboard>>
+participant "test suite" as S <<outboard>>
+participant "image build (kaniko)" as K <<infra>>
+participant "registry" as R <<infra>>
+T -> P: tag push
+P -> S: run the full suite
+S --> P: green | red
+note over P
+  hard-fail on red — the tripwire guards
+  THIS door, not a door the pipeline
+  never walks through (B9's lesson)
+end note
+P -> K: build (only on green)
+K -> R: image push
+R --> P: digest & release manifest
+P --> T: release verdict (green | red)
+note over R
+  the version surface stays truthful:
+  SERVER_VERSION matches build.gradle.kts
+  (the drift class, cured twice)
+end note
+@enduml
