@@ -1,0 +1,26 @@
+VERDICT: SHIPPED — the intended topology is ruled in docs/17: three separate universes (one daemon each), no shared journal, no shared handle registry, coupled only by the one-way XMPP rail mirror; the code already cannot implement readings (1) or (2), and the deployed config values are handed to a follow-up.
+
+[[card:bfb525f2-5551-406c-aa79-fa7c483431be]]
+
+## What
+`docs/17-universe-topology.md` (new) rules the topology behind the three per-env chorux services, plus `docs/diagrams/17-universes-are-separate.puml` situating it in the architecture.
+
+## Why
+The 2026-11-15T01:18Z probe census and 01:40Z room-by-room census showed cross-service seat visibility, an "held by another live connection" refusal across services, and differing per-service occupant sets. Three readings competed (one journal with replication lag / three journals with a shared registry / unintended drift). The ruling says: three separate universes with independent journals and in-process seat claims, plus one shared rail that mirrors same-named groups one way — which is exactly what the code implements and exactly which symptoms independence predicts.
+
+## Acceptance
+- [x] a written ruling (docs/) naming the intended topology — `docs/17-universe-topology.md:1` ("STATUS: RULING"), ruling at "The ruling" (a universe is one daemon process; own rooms, own journal dir, own claims; never replicated, never federated), "Why not one journal with replication lag", "Why not three journals with a shared handle registry", "Why the censuses read the way they do" (the exact 01:18Z / 01:40Z symptoms mapped to independence + mirror amplification), and "The intended topology, named".
+- [x] the services' config matches the ruling or a follow-up card names the drift — code side matches by construction: `room/LedgerJournal.kt:55-65` opens a local `<dir>/<group>.jsonl`; `room/SeatClaims.kt:12-27` keys claims by connection in one in-memory map (`:16` is the exact refusal string); `room/RoomRegistry.kt:20` holds rooms in a per-process `ConcurrentHashMap`; the only cross-universe coupling is the one-way mirror (`transport/xmpp/XmppEventTransport.kt:72`).
+  The deployed manifests for the three per-env chorux services are NOT in this public repo (placeholders only, `src/main/resources/application.yml:30-44`), so the ruling names the follow-up rather than asserting: §"Config status against the ruling" hands the deployment repo the check — distinct `CHORUX_LEDGER_DIR` volume per daemon, distinct `CHORUX_XMPP_NICK`, declared journal-or-in-memory stance — and names a shared PVC or shared nick as the forbidden drift. Known orthogonal doc drift named: `surface/ConnectContract.kt:79` "The journal is mortal" and the `SWARM.md` tolerance, already recorded as contested at `docs/15-law-status.md:117`.
+
+## Verification
+- Source read line-by-line against each mechanism the ruling relies on; every cited anchor re-checked after writing (`SeatClaims.kt:12-27`, `LedgerJournal.kt:33-36` and `:55-65`, `RoomRegistry.kt:17,20`, `application.yml:30-44`, `ConnectContract.kt:79`, `docs/15-law-status.md:117`, `README.md:48`, `SWARM.md:148-178`, `docs/diagrams/07-identity-geometry.puml`).
+- No production code changed; no test added (the ruling cites the existing suite as its oracle: `LedgerJournalTest`, `ChatRoomTest`, `SeatLawSpockTest`). `./gradlew test` not re-run for a docs-only change — see below.
+- Public-tree hygiene: the deployment manifests' internal service names, NodePorts and cluster hostnames are deliberately absent from `docs/17` and its diagram (generalised to "per-env front door"); the mandatory scrub was run and returns no hits.
+- PlantUML diagram: `command -v plantuml` returns nothing, `shutil.which('plantuml')` is None, `java` exists at `/opt/java/bin/java` but no plantuml jar was located; `.woodpecker.yml` has no plantuml step. The diagram was hand-read against `docs/diagrams/07-identity-geometry.puml` conventions, never rendered.
+
+## Not verified here
+- The only acceptance item that depends on state outside this repo IS verified here only as a ruling: the deployment repo's values for the three services (`CHORUX_LEDGER_DIR`, `CHORUX_XMPP_NICK`, journal stance) were not read — the ruling names the per-daemon check and the drift class instead of asserting the deployed config.
+- `docs/diagrams/17-universes-are-separate.puml` is NOT rendered and NOT PlantUML-check-validated: `command -v plantuml` is empty, no plantuml jar was found, and no CI plantuml step exists in `.woodpecker.yml`; the diagram was hand-read only (balanced `@startuml`/`@enduml`, every node declared, no orphan nodes), so its layout and readability are unproven until someone renders it.
+- `./gradlew test` was not run: the change set is documentation only (`docs/17`, its diagram, plus `README.md` and `AGENTS.md` index bullets), zero source, build or test files touched. The ruling claims no new behaviour; its oracle section names existing tests that were not re-executed in this session.
+- The live in-cluster services were not probed in this session; the census observations are taken from the card's recorded evidence, and the ruling's symptom mapping is an analysis of those observations plus the source, not a fresh measurement.
