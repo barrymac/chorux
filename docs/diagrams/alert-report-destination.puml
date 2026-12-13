@@ -1,0 +1,77 @@
+@startuml alert-report-destination
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:bec2ae0d-592a-45d4-b15c-0937b4dd833c]]
+' [[card:d5905434-5f54-4708-8df4-77bcc022fb16]]
+' [[depicts:.woodpecker.yml]]
+' [[depicts:ci/chatops-failure.sh]]
+' [[depicts:ci/release-config-control.sh]]
+' [[references:docs/diagrams/mcp-transport-session.puml]]
+' [[references:docs/diagrams/18-release-pipeline.puml]]
+title chorux CI — the red-build report destination, wired in both directions
+' Provenance: .woodpecker.yml:1089-1155 (ci-chatops-failure),
+' ci/chatops-failure.sh, ci/release-config-control.sh (report_destination + 5 mutations).
+skinparam componentStyle rectangle
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — the chorux report room surface
+  <back:#FFF4CC> outboard </back> — CI workflow, scripts & config-control gate
+end legend
+
+actor "the red pipeline" as red
+
+package "workflow text (.woodpecker.yml)" <<outboard>> {
+  component "ci-chatops-failure\nenvironment:" as env
+  component "CHORUX_DEV_URL:\n  from_secret: CHORUX_DEV_URL" as decl
+  component "commands:\nci/chatops-failure.sh" as body
+}
+
+package "the tree the step runs (ci/)" <<outboard>> {
+  component "chatops-failure.sh" as script
+  component "report_destination()" as rule
+  component "mutations (5)" as muts
+}
+
+package "the report surface" <<infra>> {
+  component "chorux room\n(session-scoped /mcp)" as room
+  component "seat ci-chatops" as seat
+}
+
+red --> body : "failure status\n(push to main)"
+body --> script : "exec"
+env --> decl
+decl ..> script : "the secret's value\nis the only home"
+script --> seat : "join (attempted)"
+seat --> room : "say: RED BUILD … tail"
+script --> script : "reads the endpoint ONLY as\n$(printenv CHORUX_DEV_URL)"
+script ..> red : "best-effort: every path exits 0" #orange
+
+rule --> env : "scan_env — the declaration\nmust be NAME: from_secret: NAME"
+rule --> body : "scan_command_text + execd_scripts\n→ the read must be named"
+rule ..> room : "REFUSES the red that\nwould land nowhere" #red
+muts --> rule : "each shape must fire"
+muts ..> env : "plants missing-secret &\nmissing-read mutations"
+
+note bottom of script
+  An unset secret is a NAMED skip in the
+  step log, never a fallback literal: the
+  destination has no second home, so the
+  public tree carries no endpoint at all.
+end note
+
+note right of rule
+  Both directions or nothing. A declared
+  secret nobody reads, and a read with no
+  declaration behind it, are the same defect:
+  the report exits 0 having said nothing.
+end note
+@enduml

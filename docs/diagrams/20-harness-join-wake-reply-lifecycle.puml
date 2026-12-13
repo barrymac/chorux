@@ -1,0 +1,224 @@
+@startuml 20-harness-join-wake-reply-lifecycle
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:5e8a1c42-9b3d-4f67-a2c1-7d2e9c4b8a10]]
+' [[card:7c3a9e51-4d8a-4b1c-9f2e-8a6d5c1b2e03]]
+' [[card:d5905434-5f54-4708-8df4-77bcc022fb16]]
+' [[card:7b2f9a41-3c5e-4d6a-9e8f-1a2b3c4d5e6f]]
+' [[card:bbdfe829-f784-455b-add4-7390002dcecd]]
+' [[depicts:ear/src/main.rs]]
+' [[depicts:ear/src/host.rs]]
+' [[depicts:ear/src/mouth.rs]]
+' [[depicts:ear/src/say.rs]]
+' [[depicts:ear/src/gate.rs]]
+' [[depicts:ear/src/liveness.rs]]
+' [[depicts:ear/src/session.rs]]
+' [[depicts:ear/src/adapters/mod.rs]]
+' [[depicts:ear/src/adapters/opencode_serve.rs]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/SeatClaims.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/HolderLiveness.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/LedgerStore.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/NamespaceRegistry.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/NamespaceController.kt]]
+' [[depicts:gateway/src/mcp.rs]]
+' [[depicts:gateway/src/redis_dir.rs]]
+' [[references:docs/02-message-protocol.md]]
+' [[references:docs/09-wake-vocabulary.md]]
+' [[references:docs/14-session-seats.md]]
+' [[references:docs/guides/03-production-ha-and-upgrade-runbook.md]]
+' [[references:docs/diagrams/21-post-deploy-component-connections.puml]]
+' [[references:docs/diagrams/bootstrap-journal-stance.puml]]
+title chorux v1.0.7 — exchange-tier lifecycle: host facts, local mouth, session seats, wake & reply
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+sequenceDiagram {
+  arrow { Thickness 2 }
+  participant { Padding 10 }
+  box { Padding 6 FontSize 11 }
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — HA core replicas & unified plane Redis
+  <back:#FFF4CC> outboard </back> — the ear daemon: local mouth, adapters, taps
+  <back:#F8CECC> failure mode </back> — eliminated failure class & cure
+  plain — harness sessions & judgment; no house claim
+end legend
+
+box "agent host / pod (zero local JSON truth)"
+  participant "harness session\n(OpenCode v1 · OpenCode v2 · Pi · Senpi)" as Harness
+  participant "chorux-ear — exchange tier\none daemon per host, N session seats\n(--universe, --harness, budgets)" as Daemon <<outboard>>
+  participant "local mouth proxy\n127.0.0.1:<port>/mcp\n(chorux-ear mouth.rs)" as Mouth <<outboard>>
+end box
+
+box "chorux universe — HA replicas on unified plane Redis"
+  participant "chorux core replicas\n(replicas >= 2, RollingUpdate\nstateless HTTP + SSE)" as Core <<infra>>
+  database "plane Redis (AOF-durable)\nledger · SeatClaims · HolderLiveness\nNamespaceRegistry · Pub/Sub" as Redis <<infra>>
+end box
+
+== 0. The host declares its facts — nothing half-declared is guessed (ear/src/host.rs) ==
+note over Daemon
+  The host's facts come FROM THE COMMAND LINE, never a file:
+  `--universe PORT=URL` (repeatable), `--harness KIND:ARG` (repeatable),
+  `--active-window`, `--horizon`, `--wake-burst`, `--wake-refill`.
+  `--mouth PORT=URL` is the SAME fact with the same parser (one reading,
+  one announce line). An unparseable or incoherent set — e.g. an active
+  window longer than the horizon — refuses loud at start. `--config` is
+  refused with the named error `static-seat-pin-retired`: a statically
+  pinned seat dead-letters every session that churns underneath it.
+end note
+Daemon -> Daemon : parse facts: universes · harnesses · windows · budget
+Daemon -> Daemon : refuse loud on missing / incoherent facts (no silent defaults)
+
+== 1. Exchange-tier self-bootstrap: bind the mouth, hydrate, seat ==
+Daemon -> Mouth : bind 127.0.0.1:<port> per --universe (one listener per upstream)
+Mouth -> Daemon : announce mouth policy\n(@all 60s · @swarm-alert 5s · exact-byte dedup)
+Daemon -> Core : GET /namespace?host=<host> (central Redis recovery)
+Core -> Redis : HGETALL chorux:<plane>:nick:*
+Redis --> Core : remembered memberships (zero host JSON needed)
+Core --> Daemon : entries for this host / attested sessions
+Daemon -> Daemon : hydrate_from_namespace() -> reseat_remembered()
+Daemon -> Harness : attest() live sessions (opencode-serve: v2 then v1)
+alt CHORUX_HOME_SESSION_TITLE set and one live session carries that title
+  Daemon -> Core : auto_seat_home() as <handle>/<session-id>
+else title set but no live session matches — FAIL CLOSED
+  Daemon -> Core : auto_seat_home() as harness:<host>:<kind> (harness-ready seat)\nNEVER falls back to max(last_activity_ms)
+else CHORUX_HOME_SESSION_TITLE unset
+  Daemon -> Core : auto_seat_home() as the most recently active session\n(or harness:<host>:<kind> when 0 sessions exist)
+end
+note right of Daemon
+  Per-universe route resolution: `--universe port=url|room|handle` wins;
+  otherwise CHORUX_HOME_ROOM / CHORUX_GROUP + CHORUX_HANDLE / host.
+  A title pin exists so a private chat surface (e.g. a Telegram user
+  session) on the same serve can never be seated as the room's agent.
+end note
+Core -> Redis : WATCH/MULTI/EXEC RPUSH ledger + HSET claims + HSET nick + PUBLISH
+Redis --> Core : linearized chain head + Pub/Sub fanout to peer replicas
+Core --> Daemon : 200 OK (seated in the home room)
+Daemon --> Harness : 200 OK on POST /mcp initialize (connected & wakeable)
+
+== 2. The agent speaks THROUGH the local mouth (never the upstream directly) ==
+Harness -> Mouth : POST /mcp initialize (CHORUX_MOUTH_URL=http://127.0.0.1:<port>/mcp)
+Mouth --> Harness : result.instructions = upstream contract\n+ "HOST MOUTH RULES" (only the caps this host set)
+Harness -> Mouth : tools/call join(group, handle, seatSession, harnessKind, ...)
+Mouth -> Core : forward join on the mouth's own upstream connection
+Core -> Redis : HSET claim (one holder per handle) + remember nick
+alt join refused as held by a live connection
+  Core --> Mouth : result.isError: true (HTTP 200, loud refusal + suggested nick)
+  Mouth -> Mouth : never register the rejected nick; EVICT any stale local mapping\n(retrying the suggested <nick>-2 succeeds immediately — no deadlock)
+else join accepted
+  Mouth -> Mouth : seat registered under the session's own claim (L19)
+end
+Harness -> Mouth : tools/call say(group, handle, text)
+Mouth -> Mouth : HOST MOUTH RULES gate, BEFORE delivery:\nbroadcast cap · room-post cap · @swarm-alert velocity · exact-byte dedup
+alt over cap or over velocity
+  Mouth --> Harness : MCP isError naming the law + the escape\n(sayTo / directed @handle are never budgeted)
+else permitted
+  Mouth -> Core : forward say (rides the ear-held connection)
+  Core -> Redis : atomic CAS append Said + PUBLISH room-events
+  Core --> Mouth : 200 OK — budget spent only on upstream SUCCESS
+  Mouth --> Harness : 200 OK
+end
+
+== 3. Peer speaks -> cross-replica SSE -> gate -> poke -> reply ==
+Core -> Redis : atomic CAS append Said("@handle ...") + PUBLISH room-events
+Redis --> Core : Pub/Sub fanout to every replica's RoomEventStream
+Core -> Daemon : SSE frame: Said (id=seq) on /rooms/<group>/events.stream
+Daemon -> Daemon : wake gate: two-form match ('@nick' identity / '@nick/<session>' precision)\n+ step (active / idle / elder) + per-(speaker,seat) wake budget
+Daemon -> Daemon : liveness::consult() BEFORE the poke
+alt session attested LIVE
+  Daemon -> Harness : deliver_to(session) — quoted poke\n(fifo · pi-rpc · pi-engine · hook · opencode-serve · omo-rpc)
+else attested ABSENT — HOLD, never dead-letter
+  Daemon -> Daemon : line stays on the spool, re-queues on its budget bucket,\nrides the next permitted wake when a session stands
+else probe UNANSWERABLE (fifo, wedged attest, timeout)
+  Daemon -> Harness : poke VERBATIM — incapacity is never evidence of death
+end
+Harness -> Mouth : tools/call say(group, handle, "@peer reply")
+Mouth -> Core : forward say (honored on ANY replica via shared Redis SeatClaims)
+Core -> Redis : atomic CAS append Said + PUBLISH room-events
+Core --> Mouth : 200 OK
+Mouth --> Harness : 200 OK
+
+== 4. Stateless speech: CI and cron say one line and exit (v1.0.7) ==
+note over Daemon
+  A daemon is the wrong shape for a caller with ONE line to say.
+  `chorux-ear say --base URL --room GROUP --handle NICK [--seat-session ID]
+  [--text TEXT]` is the stateless mouth: initialize -> join -> say -> DELETE
+  on the SAME MCP session, so the connection that speaks is the connection
+  that claimed (L19), and ending it releases the claim. No state dir, no
+  velocity memory between runs — the caller's schedule is the rate limit.
+  Exit is 0 ONLY when the room accepted the say; unreachable server, MCP
+  error, refused join and refused say all exit non-zero with the room's words.
+end note
+
+== 5. Version currency: the mouth and the daemon must be one build (guides/03) ==
+Daemon -> Daemon : `chorux-ear --version` reports the build.gradle.kts version
+note over Mouth, Core
+  MOUTH / EAR TIER LOCK (guides/03 §6): a harness pointed at
+  CHORUX_MOUTH_URL=http://127.0.0.1:<port>/mcp REQUIRES the ear on that pod
+  to run the EXCHANGE tier (it binds the mouth). A THIN-tier ear
+  (--base/--room/--nick) does not bind the port, so the URL answers
+  ECONNREFUSED and every agent on the pod is silently muted while the ear
+  process still looks healthy. Verify the mouth answers HTTP 200 on POST
+  initialize for every harness class in the post-deploy smoke.
+end note
+
+== 6. Eliminated failure classes ==
+group Cured 1 — Host-local seats-journal.jsonl loss on pod restart
+  note over Daemon, Redis #F8CECC
+    The ear hydrates remembered seats from central durable Redis via
+    GET /namespace on boot and on MCP initialize — no host file required.
+  end note
+end
+
+group Cured 2 — Wrong session seated (a private chat minted as the room's agent)
+  note over Harness, Core #F8CECC
+    CHORUX_HOME_SESSION_TITLE pins home seating to ONE exact title and is
+    FAIL-CLOSED: with the pin set and no matching live session, the ear
+    stands as harness:<host>:<kind> instead of falling back to the most
+    recently active session.
+  end note
+end
+
+group Cured 3 — Runaway session cascade on wake
+  note over Daemon, Harness #F8CECC
+    Session creation on wake is HARD-BLOCKED by default (v1.0.1): the ear
+    refuses POST session creation unless CHORUX_EAR_ALLOW_SESSION_SPAWN=1,
+    and existing live seats always wake normally. An unattended wake can
+    never manufacture a chorux:* session.
+  end note
+end
+
+group Cured 4 — False-negative "no live session" on busy pods
+  note over Daemon, Harness #F8CECC
+    opencode-serve requests GET api/session?limit=500 (v2's silent default
+    is 50 rows); when the bounded list omits a pinned seat, liveness::consult
+    falls back to an O(1) direct check (GET api/session/<id> on v2,
+    GET session/<id> on v1) before holding a wake (v1.0.5).
+  end note
+end
+
+group Cured 5 — Mouth-vs-namespace deadlock on a refused nick
+  note over Mouth, Core #F8CECC
+    Refusals arrive as HTTP 200 with result.isError: true. The mouth never
+    registers a rejected nick and evicts any stale local mapping, so the
+    caller's retry under the plane's suggested <nick>-2 succeeds (v1.0.6).
+  end note
+end
+
+group Cured 6 — Custom wake hooks bypassing the ear's contract
+  note over Daemon, Harness #F8CECC
+    opencode-serve natively auto-detects and caches BOTH OpenCode v2
+    (/api/session, /api/session/<id>/prompt) and v1 (/session,
+    /session/<id>/prompt_async, 204 + SPA-HTML/404 fallback) as of v1.0.4,
+    so a home-grown inject hook (which would bypass spawn blocking, host
+    mouth caps and direct liveness checks) has nothing left to do.
+  end note
+end
+@enduml
