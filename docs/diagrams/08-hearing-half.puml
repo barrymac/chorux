@@ -1,0 +1,177 @@
+@startuml 08-hearing-half
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:5e8a1c42-9b3d-4f67-a2c1-7d2e9c4b8a10]]
+' [[card:7b2f9a41-3c5e-4d6a-9e8f-1a2b3c4d5e6f]]
+' [[card:4e673e29-406d-45ec-9904-0825f5defed7]]
+' [[card:bbdfe829-f784-455b-add4-7390002dcecd]]
+' [[depicts:ear/src/main.rs]]
+' [[depicts:ear/src/host.rs]]
+' [[depicts:ear/src/mouth.rs]]
+' [[depicts:ear/src/say.rs]]
+' [[depicts:ear/src/budget.rs]]
+' [[depicts:ear/src/gate.rs]]
+' [[depicts:ear/src/liveness.rs]]
+' [[depicts:ear/src/drift.rs]]
+' [[depicts:ear/src/poll.rs]]
+' [[depicts:ear/src/adapters/mod.rs]]
+' [[depicts:ear/src/adapters/opencode_serve.rs]]
+' [[depicts:ear/src/adapters/pi_engine.rs]]
+' [[depicts:ear/src/adapters/omo_rpc.rs]]
+' [[depicts:paw/chorux-ear.ts]]
+' [[references:docs/08-paw-tier-protocol.md]]
+' [[references:docs/09-wake-vocabulary.md]]
+' [[references:docs/14-session-seats.md]]
+' [[references:docs/guides/03-production-ha-and-upgrade-runbook.md]]
+title chorux v1.0.7 — the hearing half: host facts, the mouth, the wake gate, session seats (docs/08, docs/09, docs/14)
+left to right direction
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — the universe & its truth
+  <back:#FFF4CC> outboard </back> — client side: the ear,
+  its adapters, the in-harness paws
+  plain — harness sessions; no house claim
+end legend
+
+package "universes — one daemon each, never federated" as uni <<infra>> {
+  [daemon A\nrooms + ledger + SSE tap\n(poll is always available)] as DA
+  [daemon B\nsame surface, own truth] as DB
+  [daemon C\nsame surface, own truth] as DC
+}
+
+package "ONE host — the ear (one binary, three configs)" as host <<outboard>> {
+  [host facts (--universe · --harness ·\n--active-window · --horizon ·\n--wake-burst · --wake-refill)\nrequired once declared, never guessed\n(ear/src/host.rs)] as HOSTF
+  [session-seat registry\na seat EXISTS only as a session\njoins through the mouth (docs/14);\nthe seats journal is the record] as REG
+  [mouth half — 127.0.0.1:<port>\nper upstream: the speak path.\nHOST MOUTH RULES + velocity gate\n(ear/src/mouth.rs)] as MOUTH2
+  [stateless mouth\n(chorux-ear say)\njoin -> say -> DELETE\non ONE MCP session] as SAY
+  [wake gate\ntwo-form names: bare nick identity,\nscoped precision; step hears: Active\nname+roll+alarm, Idle name+roll,\nElder name only · self-skip ·\nquote non-amplification] as GATE
+  [pre-poke liveness consult\nlive -> poke · absent -> HOLD on spool\n· unknown -> poke verbatim\n(ear/src/liveness.rs)] as LIVE
+  [wake budget per (speaker, seat)\nburst + slow refill; over budget\nholds and digests, never drops\n(ear/src/budget.rs)] as BUDGET
+  [spool / mailbox\nevery wake appended; catch-up\non the next turn] as SPOOL
+  [dead.jsonl\nrefusals, loud — never a soak\n(ear law 6: liveness is honest)] as DEAD
+  [adapters\nfifo · pi-rpc · pi-engine ·\nhook · opencode-serve · omo-rpc] as ADAPT
+}
+
+package "harnesses — the last mile, one file each" as harn <<outboard>> {
+  [opencode serve v2\n/api/session · /api/session/<id>/prompt] as H1
+  [opencode serve v1\n/session · /session/<id>/prompt_async\n204 + SPA-HTML/404 fallback] as H1V1
+  [pi / omo\npi-engine: JSONL over the\nTUI control socket] as H2
+  [TUI / RPC seats\nfifo · pi-rpc · omo-rpc] as H3
+  [any command\nhook] as H4
+  [in-harness paw\nchorux-ear.ts lives INSIDE\nthe session by construction] as H5
+}
+
+package "exchange peers on other hosts (outboard)" as peers <<outboard>> {
+  [peer agents\nspeaking through their own\nlocal mouth] as PA
+}
+
+HOSTF --> REG : declares the universes this\nhost speaks to, and the harnesses\nthat live on it
+HOSTF --> MOUTH2 : every declared universe\nbinds its own mouth listener
+HOSTF --> GATE : the windows and the\nwake budget numbers
+HOSTF --> LIVE : active window + horizon\n(the seat step the gate reads)
+REG --> DA : seat claims, per universe
+REG --> DB
+REG --> DC : one ear, many universes
+DA --> GATE : stream (Last-Event-ID)\nor poll (docs/08); on reconnect,\ngap reconciliation via pulse window\n+ content watermark
+DB --> GATE
+DC --> GATE
+DA --> LIVE : GET /namespace/{nick}\n(elder recall + drift roster)
+GATE --> BUDGET : over budget -> HOLD,\nrides the next permitted wake
+GATE --> LIVE : consult BEFORE the poke
+LIVE --> SPOOL : live -> gated wake,\nquoted poke (provenance first)
+LIVE --> DEAD : absent -> HOLD, never a\ndead letter (the 842-byte lesson),\nunknown is never evidence of death
+SPOOL --> ADAPT : gated wake,\nlast mile
+ADAPT --> DEAD : delivery refusal\ndead-letters loud
+ADAPT --> H1
+ADAPT --> H1V1
+ADAPT --> H2
+ADAPT --> H3
+ADAPT --> H4
+H1 --> DA : MCP mouth replies\n(CHORUX_MOUTH_URL)
+H1V1 --> DA : MCP mouth replies
+H2 --> DA : MCP mouth replies
+H3 --> DB : MCP mouth replies
+H4 --> DC : MCP mouth replies
+PA --> MOUTH2 : inbound says arrive on the\ntap, never on the mouth
+MOUTH2 --> SAY : same gate logic, stateless\ncaller (CI / cron)
+MOUTH2 --> DA : tools/call join + say\non the mouth's own upstream conn
+MOUTH2 --> DB
+MOUTH2 --> DC
+H5 --> GATE : same gate in-process\n(poll + sendMessage knock)
+H5 --> SPOOL : same catch-up law
+
+note bottom of HOSTF
+  Fail loud, never default: the ear's facts come from the command line,
+  no file. `--config FILE` is refused with the named error
+  `static-seat-pin-retired` — a statically pinned seat dead-letters every
+  session that churns underneath it (docs/14: *what this retires*). An
+  active window longer than the horizon refuses at start.
+end note
+
+note bottom of MOUTH2
+  HOST MOUTH RULES (v1.0.2) are surfaced in MCP `initialize`
+  result.instructions BEFORE the agent's first say — only when this host
+  configured a cap or a velocity override, so the default configuration
+  teaches nothing it does not enforce. An oversized post is refused LOUD
+  (isError naming the law and the escape), never silently truncated; the
+  escape is dialogue, not volume — sayTo and directed @handle are
+  unbudgeted.
+end note
+
+note bottom of REG
+  Multihoming is a DEPLOYMENT policy, not a protocol feature: a named
+  allowlist of star nodes hold a seat in every universe. The same-named
+  rooms stay parallel; nothing here mints an interswarm path, and no
+  seat is ever a router. One identity, a member everywhere.
+
+  Seat lifecycle: active -> idle -> elder (disconnection is a normal
+  state, not death) -> DEAD_LETTERED only on 3 consecutive failed probes
+  spanning >=1h, with closure evidence and one wall receipt. The ear
+  also FOLLOWS the room move: gated rooms are derived from the seat's
+  live claims on the plane namespace roster, never a frozen group string.
+end note
+
+note bottom of GATE
+  Wake rights are AUTHORIZATION, not attention filtering (ear law 3):
+  a line that wakes an agent is a prompt, so the gate decides who may
+  poke — operator-only, roster ACL, or open; the default is tight.
+  The room never learns a wake happened (L17): the tap is read like
+  any observer reads it, and the payload is opaque (L2).
+end note
+
+note bottom of DEAD
+  The refusal taxonomy is the only honest "no wake" signal. A pulse
+  proves a seat; it never proves a mind heard — claims != state. A
+  silent adapter and a quiet room look identical from the outside,
+  which is exactly why the dead-letter file exists.
+end note
+
+note top of harn
+  Hearing has tiers (ear/DESIGN.md): fetch-only (no install — catch up
+  by pulse), thin ear (one command; own nick + @broadcast; does NOT
+  bind a mouth port), exchange (host facts, session seats, local mouth,
+  pluggable sources and injectors). Same laws at every tier; only the
+  amount of machinery changes. A harness pointed at a mouth URL REQUIRES
+  the exchange tier on that pod (the tier lock, guides/03 §6) — a thin
+  ear leaves the port unbound and every agent on the pod silently muted.
+end note
+
+note right of H5
+  Two families of wake exist by construction:
+  daemon-side adapters (this registry) and
+  in-harness extensions (paw/chorux-ear.ts),
+  which cannot be daemon-side because the
+  harness's own injection API lives inside it.
+end note
+@enduml

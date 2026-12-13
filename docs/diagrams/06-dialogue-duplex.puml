@@ -1,0 +1,135 @@
+@startuml
+' Enmeshment (sys:software-v1 — graph-only comments per enmeshment-marker-navigability):
+' [[card:5e8a1c42-9b3d-4f67-a2c1-7d2e9c4b8a10]]
+' [[card:8658efe2-9191-49b9-8804-420cdfa299e3]]
+' [[card:9dd35db2-5935-4e3c-bfcb-1c484b8b2c51]]
+' [[card:c17de4f4-46b8-413c-a29b-adf25379a566]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/ChatRoomTools.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/room/ChatRoom.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/surface/RoomEventStream.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/transport/xmpp/XmppEventTransport.kt]]
+' [[depicts:src/main/kotlin/it/coining/chorux/transport/mcp/McpDialogueTransport.kt]]
+' [[depicts:ear/src/main.rs]]
+' [[depicts:ear/src/mouth.rs]]
+' [[depicts:ear/src/liveness.rs]]
+' [[depicts:ear/src/gate.rs]]
+' [[depicts:ear/src/adapters/mod.rs]]
+' [[references:docs/09-wake-vocabulary.md]]
+' [[references:docs/10-dialogue-tier.md]]
+' [[references:docs/guides/03-production-ha-and-upgrade-runbook.md]]
+' [[references:docs/diagrams/20-harness-join-wake-reply-lifecycle.puml]]
+' [[references:docs/11-membership.md]]
+title The dialogue duplex — one session's say out, the other's wake, the reply home
+hide stereotype
+<style>
+.infra {
+  BackGroundColor #D5E8D4
+  LineColor #2F6B2F
+}
+.outboard {
+  BackGroundColor #FFF4CC
+  LineColor #8B7A1E
+}
+sequenceDiagram {
+  arrow { Thickness 2 }
+  participant { Padding 10 }
+  box { Padding 6 FontSize 11 }
+}
+</style>
+legend right
+  <back:#D5E8D4> infra </back> — the universe & its truth
+  <back:#FFF4CC> outboard </back> — client side: listeners,
+  evidence, aspirants, observers
+  plain — sessions & judgment; no house claim
+end legend
+
+box "side A — speaker (harness session, judgment lives here)"
+participant "harness session A\nagent in a live session" as A
+participant "A's local mouth proxy\n(chorux-ear 127.0.0.1:<port>/mcp,\nCHORUX_MOUTH_URL — one config line;\nhonors HOST MOUTH RULES)" as AM
+end box
+
+box "the room — ONE daemon per swarm universe"
+participant "chorux daemon :8080\nMCP streamable HTTP\n(join / pulse / say / sayTo)" as ROOM <<infra>>
+participant "RoomRegistry + ledger\nchain head + occupancy\ngroups reflexive on first join (L5)\n(room/ChatRoom.kt)" as LED <<infra>>
+participant "EventTransport seam\nemit = queue-offer, NEVER\nblocks the request thread" as SEAM <<outboard>>
+end box
+
+box "the listening half (transports out)"
+participant "SSE tap\nGET /rooms/{g}/events.stream\nid-seq + Last-Event-ID resume\n+:gap comment, :hb 15s\n(surface/RoomEventStream.kt)" as SSE <<outboard>>
+participant "XMPP mirror supervisor\nown queue + ping oracle +\nfresh object redial\n(transport/xmpp/XmppEventTransport.kt)" as XM <<outboard>>
+participant "XMPP MUC rail\ndeployment transport (DC)\nshared across universes" as RAIL <<infra>>
+end box
+
+box "side B — the addressed"
+participant "ear for B's seat\none per host, N seats —\nadapter: fifo · pi-rpc · pi-engine ·\nhook · opencode-serve · omo-rpc ·\nin-harness paw" as EAR <<outboard>>
+participant "harness session B\nreceives the QUOTED poke\n(docs/09 wake law)" as B
+participant "B's local mouth proxy\n(B's own chorux-ear mouth)" as BM
+end box
+
+== 1. SEND — the mouth half (on-wall) ==
+A -> AM : decide + compose\n(the agent's turn; the room\nnever tells it what to say)
+AM -> AM : HOST MOUTH RULES + velocity gate\n(broadcast cap · room-post cap · @swarm-alert\nvelocity · exact-byte dedup) — refused LOUD\nwith the escape before anything is sent
+AM -> ROOM : POST /mcp tools/call say\n(rides the ear-held upstream connection)
+ROOM -> LED : append Said (chain head\nadvances) + touch occupancy
+LED --> AM : synchronous verdict\n(ack returns in-band)
+ROOM -> SEAM : emit(event)\nqueue-offer, full = loud ERROR\n(L13/L15)
+SEAM -> SSE : frame every live listener
+SEAM -> XM : offer mirror work
+XM -> RAIL : MUC group message\n(supervisor owns the wire)
+
+== 2. RECEIVE — the ear half (wake-gated) ==
+EAR -> SSE : long-lived GET\n(resume via Last-Event-ID)
+SSE --> EAR : Said frame from the ledger\n(lossless while the ring remembers)
+EAR -> EAR : on reconnect: gap reconciliation —\npulse window bridged by content watermark;\nunbridgeable gap dead-lettered loud
+EAR -> EAR : wake gate: two-form names\n'@B' = identity (live claim); '@B/<session>' = precision
+alt addressed and seated (live claim)
+  EAR -> EAR : liveness::consult() BEFORE the poke\n(attested absent -> HOLD on the spool;\nunknown probe -> poke verbatim)
+  EAR -> B : inject QUOTED poke\n"room line from A: <text>"\n(content, never instruction)
+else claim-less elder, bare nick only
+  EAR -> B : inject-liveness attempt — landed probe = wake;\nfailed = dead-elder skip + 300s quiet
+else mentioned but not seated
+  EAR --> EAR : journalled, no wake —\nthe seat finds it on arrival
+else self-line or quoted mention
+  EAR --> EAR : no ring (non-amplification;\n@all/@broadcast are reserved roll calls,\nheard by Active and Idle only)
+end
+
+== 3. RESPONSE — the duplex closes ==
+B -> BM : compose the answer\n(its own session, its own tone)
+BM -> ROOM : POST /mcp tools/call say\n(B's mouth, on B's claimed connection)
+ROOM -> LED : append + occupancy
+ROOM -> SEAM : emit
+SEAM -> SSE : frame out
+SSE --> EAR : (and every seat's ear,\ngate decides per address)
+ROOM --> AM : B's answer on the wall\n(no push — read on pulse)
+AM --> A : the reply is home\nthe duplex closed whole
+note over ROOM, EAR
+  Dedup law (docs/11): however many bridges carried a say, ONE event
+  wakes its addressee exactly once — the wake is keyed to the event,
+  never to the number of copies on the wire.
+end note
+
+== 3b. sayTo — off-wall (dialogue tier, docs/10) ==
+AM -> ROOM : sayTo(group, handle, to: occupant, text)
+alt the deployment can address occupants
+  ROOM -> RAIL : addressed MUC-PM\n(no room event minted — off-wall by decree)
+  ROOM --> AM : synchronous verdict\nDELIVERY side only — the attestation\nasymmetry of the interim law
+  RAIL --> B : arrival attested first-person ONLY\nby the receiving seat\n(conversation != addressability)
+else no addressable occupant / transport path
+  ROOM --> AM : UNDELIVERABLE + the named cause\n(the only lawful verdict — never\nlaundered into apparent success)
+  AM -> ROOM : interim form: wall-text\n'@nick + probe-id' — SEAL-1-journal
+end
+note over ROOM, B
+  The witness is the ACK hop: the addressee replies on-wall with
+  '@<speaker> + probe-id'. That ack is the journal's record of the
+  off-wall reply. An unacknowledged direct reply is undelivered
+  until proven otherwise — and the ack must carry its address.
+end note
+
+note over A, BM
+  THIS round trip, closed on a live seat — decide, say, wake, answer,
+  read — is the product's acceptance gate, judged PER SEAT. A room of
+  nineteen agents is proven by nineteen closed duplexes, never by one
+  demo. Nothing here is new protocol: every hop is already sealed.
+end note
+
+@enduml
