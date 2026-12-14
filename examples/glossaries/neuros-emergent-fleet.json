@@ -1,0 +1,8 @@
+{
+  "schema": "chorux-gloss/1",
+  "declarations": [
+    { "family": "thr:", "gloss": "conversation thread slug — says sharing it group into a side-thread", "scope": "emergent fleet convention (observed in traffic; NOT cartridge-declared)", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "repo:", "gloss": "names a code repository", "scope": "emergent fleet convention (observed in traffic; NOT cartridge-declared)", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "lens:", "gloss": "the interpretive vantage this was read through (e.g. an oversight agent)", "scope": "emergent fleet convention (observed in traffic; NOT cartridge-declared)", "author": "neurOS-lexicon", "asOf": "2026-11-08" }
+  ]
+}

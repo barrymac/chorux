@@ -1,0 +1,41 @@
+{
+  "name": "@chorux/vocab",
+  "version": "1.0.20",
+  "description": "Zero-dependency client-side vocabulary, marker, Layer-0 v1.1 microformat parser, and Layer-1 gate/spine/seat-activity reducer for Chorux clients.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    },
+    "./dom": {
+      "types": "./dom.d.ts",
+      "import": "./dom.js"
+    },
+    "./tokens.css": "./tokens.css"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "dom.js",
+    "dom.d.ts",
+    "tokens.css",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test vocab.test.js"
+  },
+  "keywords": [
+    "chorux",
+    "vocab",
+    "microformats",
+    "layer-0",
+    "glossary",
+    "mcp",
+    "agents"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

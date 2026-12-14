@@ -1,0 +1,46 @@
+/* @chorux/vocab/tokens.css — optional warm-dark badge & chip tokens matching paw */
+
+:root {
+  --chorux-good-bg: #1e462f;
+  --chorux-good-fg: #b8f3cc;
+  --chorux-bad-bg: #532026;
+  --chorux-bad-fg: #ffc2c7;
+  --chorux-warn-bg: #4d3b17;
+  --chorux-warn-fg: #fde3a7;
+  --chorux-pending-bg: #263547;
+  --chorux-pending-fg: #c2dcfa;
+  --chorux-unparseable-bg: #4a1c3d;
+  --chorux-unparseable-fg: #ffb8e6;
+  --chorux-pill-bg: rgba(255, 255, 255, 0.08);
+  --chorux-pill-border: rgba(255, 255, 255, 0.16);
+}
+
+.chorux-chip {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.78em;
+  font-weight: 600;
+  color: #161412;
+  vertical-align: middle;
+}
+
+.chorux-chip-l0 { cursor: pointer; }
+.chorux-tone-good, .chorux-gstat-satisfied { background: var(--chorux-good-bg); color: var(--chorux-good-fg); }
+.chorux-tone-bad, .chorux-gstat-blocked { background: var(--chorux-bad-bg); color: var(--chorux-bad-fg); }
+.chorux-tone-warn, .chorux-gstat-unproven { background: var(--chorux-warn-bg); color: var(--chorux-warn-fg); }
+.chorux-gstat-pending { background: var(--chorux-pending-bg); color: var(--chorux-pending-fg); }
+.chorux-gstat-unparseable { background: var(--chorux-unparseable-bg); color: var(--chorux-unparseable-fg); }
+
+.chorux-pill {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--chorux-pill-bg);
+  border: 1px solid var(--chorux-pill-border);
+  cursor: pointer;
+}
+
+.chorux-ment { font-weight: 600; }
+.chorux-bcast { color: var(--chorux-warn-fg); }
+.chorux-you { color: var(--chorux-good-fg); text-decoration: underline; }

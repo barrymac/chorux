@@ -1,0 +1,11 @@
+{
+  "schema": "chorux-gloss/1",
+  "declarations": [
+    { "family": "card:", "gloss": "a work item's identity — the kanban unit of the graph (uuid-addressable)", "scope": "neurOS sys:work-graph-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "blocks:", "gloss": "dependency edge: this work stands in the way of the target", "scope": "neurOS sys:work-graph-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "blocked-by:", "gloss": "reverse dependency edge: this work waits on the target", "scope": "neurOS sys:work-graph-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "depends-on:", "gloss": "dagify edge: the named thing must exist/finish first — dependency, provenance-strict", "scope": "neurOS sys:work-graph-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "depicts:", "gloss": "a diagram (usually PlantUML) that renders the referenced thing", "scope": "neurOS sys:work-graph-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" },
+    { "family": "references:", "gloss": "grounds a claim in a file — the primary source, cited as path or path#line", "scope": "neurOS sys:work-graph-v1 cartridge", "author": "neurOS-lexicon", "asOf": "2026-11-08" }
+  ]
+}
